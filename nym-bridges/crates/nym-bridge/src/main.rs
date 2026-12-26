@@ -187,6 +187,7 @@ fn spawn_transports(
 }
 
 /// Runs a listener until `token` is cancelled, trying again after a pause whenever it fails.
+/// Only the first of a run of identical errors is logged.
 async fn keep_running<F: Future<Output = Result<()>>>(
     name: &str,
     address: SocketAddr,
@@ -194,12 +195,17 @@ async fn keep_running<F: Future<Output = Result<()>>>(
     mut serving: Arc<DropGuard>,
     launch: impl Fn() -> F,
 ) {
+    let mut logged = String::new();
     while let Err(e) = launch().await {
-        error!(
-            "{name} listener on {address} failed: {e:#}; will retry in {}s if another transport \
-             is still working",
-            RETRY_INTERVAL.as_secs()
-        );
+        let reason = format!("{e:#}");
+        if reason != logged {
+            error!(
+                "{name} listener on {address} failed: {reason}; will retry every {}s while \
+                 another transport is working",
+                RETRY_INTERVAL.as_secs()
+            );
+            logged = reason;
+        }
         let others = Arc::downgrade(&serving);
         drop(serving);
         tokio::select! {
