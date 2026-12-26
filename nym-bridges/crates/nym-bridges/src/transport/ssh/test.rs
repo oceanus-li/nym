@@ -1133,3 +1133,96 @@ async fn established_session_outlives_handshake_timeout_and_holds_guard() {
         .expect("guard was not released after the client disconnected")
         .unwrap_err();
 }
+
+/// Accepts one connection from a real client that authenticates, opens its channel and then just
+/// stays connected, answering keepalives. Returns the server's end of the channel, the client's
+/// handle and channel, and a receiver that resolves once the server's socket is closed.
+async fn accept_silent_client() -> (
+    ServerChannelStream,
+    russh::client::Handle<AcceptAnyHostKey>,
+    Channel<russh::client::Msg>,
+    oneshot::Receiver<()>,
+) {
+    let client_auth_key = generate_auth_key();
+    let server_cfg = ServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        client_auth_key: Some(client_auth_key.clone()),
+        ..Default::default()
+    }
+    .generate_config(&mut rand::rng());
+    let listener = TcpListener::bind(server_cfg.listen).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = create_listener(&server_cfg).unwrap();
+
+    // dropped along with the socket
+    let (guard, closed) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        accept(
+            config,
+            server_cfg.expected_username(),
+            server_cfg.client_auth_pubkey().unwrap(),
+            stream,
+            guard,
+        )
+        .await
+        .unwrap()
+    });
+
+    let client_config = Arc::new(russh::client::Config::default());
+    let mut handle = russh::client::connect(client_config, addr, AcceptAnyHostKey)
+        .await
+        .unwrap();
+    let private_key = InnerClientOptions::parse_base64_auth_key(&client_auth_key).unwrap();
+    let auth_key = PrivateKeyWithHashAlg::new(Arc::new(private_key), None);
+    let auth = handle
+        .authenticate_publickey(DEFAULT_SSH_USER, auth_key)
+        .await
+        .unwrap();
+    assert!(auth.success());
+    let channel = handle.channel_open_session().await.unwrap();
+
+    (server.await.unwrap(), handle, channel, closed)
+}
+
+#[tokio::test]
+async fn dropping_the_server_stream_closes_the_socket() {
+    let (stream, _handle, _channel, closed) = accept_silent_client().await;
+    drop(stream);
+
+    tokio::time::timeout(CLOSE_GRACE * 5, closed)
+        .await
+        .expect("the client kept the session open")
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn session_without_a_reply_closes_the_socket() {
+    let wireguard = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fwd_addr = wireguard.local_addr().unwrap();
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let (stream, _handle, _channel, closed) = accept_silent_client().await;
+    let (recv, send) = tokio::io::split(stream);
+    let forward = tokio::spawn(crate::forward::responder::process_udp(
+        recv,
+        send,
+        Arc::new(sock),
+        crate::session::Session::new(&fwd_addr, &"192.0.2.1:1000".parse().unwrap()),
+        1500,
+        CancellationToken::new(),
+    ));
+    tokio::task::yield_now().await;
+
+    // skips the wait for a reply
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+
+    tokio::time::timeout(CLOSE_GRACE * 5, async {
+        forward.await.unwrap();
+        closed.await.unwrap_err();
+    })
+    .await
+    .expect("the client kept the session open");
+}

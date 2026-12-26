@@ -1801,6 +1801,7 @@ dependencies = [
  "nym-bin-common",
  "nym-bridges",
  "quinn",
+ "rustix",
  "rustls",
  "tokio",
  "tokio-rustls",

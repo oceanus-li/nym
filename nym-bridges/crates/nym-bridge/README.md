@@ -180,12 +180,6 @@ client_params_path = "/home/nym/.nym/nym-nodes/default-nym-node/config/client_br
 # Set of public IPs that address the listening host (usually and Ipv4 and IPv6 pair)
 public_ips = ["192.168.0.1", "fe80::1"]
 
-# Maximum number of concurrent connections to allow from a single client IP (for IPv6, a /64),
-# counted across all transports. Defaults to 64, and 0 refuses every client. Raise it if many
-# clients share one address (e.g. behind a NAT). TLS and SSH connections from loopback, such as
-# those of a reverse proxy on this host, are not counted.
-# per_ip_connection_limit = 64
-
 [forward]
 # Target address where client traffic will be forwarded.
 #
@@ -205,8 +199,8 @@ listen = "[::]:4443"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
-# connection_limit = 2048
+# Maximum number of concurrent connections to allow (0 refuses every client)
+# connection_limit = 0
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, for use in ED25519 based self signed certs
 private_ed25519_identity_key_file = '/home/nym/.nym/nym-nodes/default-nym-node/data/quic_ed25519_identity.pem'
@@ -226,8 +220,8 @@ listen = "[::]:4443"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
-# connection_limit = 2048
+# Maximum number of concurrent connections to allow (0 refuses every client)
+# connection_limit = 0
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, for use in ED25519 based self signed certs
 private_ed25519_identity_key_file = '/home/nym/.nym/nym-nodes/default-nym-node/data/tls_ed25519_identity.pem'
@@ -247,8 +241,8 @@ listen = "[::]:4422"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
-# connection_limit = 2048
+# Maximum number of concurrent connections to allow (0 refuses every client)
+# connection_limit = 0
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, used as the SSH host key
 private_ed25519_identity_key_file = '/home/nym/.nym/nym-nodes/default-nym-node/data/ssh_ed25519_identity.pem'
@@ -283,6 +277,10 @@ Fields requiring manual review:
   private key (not the host identity key above) that the server uses to authenticate connecting
   clients via SSH `publickey` auth. This same key must also be given to the client (as
   `client_auth_key` in the client parameters file, see below).
+
+Connections across all transports are limited to half of the process's file descriptor limit less
+a small reserve (at most 32768); the number is logged at startup. Raise `LimitNOFILE` to raise it.
+A session that gets no reply from `forward.address` within 30 seconds is closed.
 
 #### 3) Bridge client parameter file
 

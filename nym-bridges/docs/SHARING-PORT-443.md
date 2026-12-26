@@ -133,10 +133,3 @@ shows the service as active even when the new transport is not. Always confirm t
 free (`ss -ltn "sport = :<port>"` / `ss -lun "sport = :<port>"`) before adding anything, run the
 same command after the restart to confirm that `nym-bridge` now listens there, and keep the
 pre-change backup (`add-stealth-ports.sh` does this automatically).
-
-## Connection limits behind the proxy
-
-`nym-bridge` sees every client of this setup as `127.0.0.1`, so `per_ip_connection_limit` and
-`block` cannot tell them apart. Loopback connections are exempt from `per_ip_connection_limit`, and
-`connection_limit` still caps their total. To limit single addresses, use nginx's `limit_conn` in
-the `stream` block.

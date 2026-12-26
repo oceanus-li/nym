@@ -7,14 +7,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::{
-    collections::HashMap,
-    future::IntoFuture,
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    time::Duration,
-};
+use std::sync::{Arc, OnceLock};
+use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, time::Duration};
 
 use nym_bridges::{
     config::{ForwardConfig, PersistedServerConfig, TransportServerConfig},
@@ -47,14 +41,13 @@ fn pretty_build_info_static() -> &'static str {
     PRETTY_BUILD_INFORMATION.get_or_init(|| bin_info!().pretty_print())
 }
 
-/// How long a peer has to complete its TLS or SSH handshake, so that stalling mid-handshake
-/// cannot tie up a task and a file descriptor indefinitely (slowloris).
+/// How long a peer has to complete its handshake, so that stalling cannot tie up a connection slot
+/// indefinitely (slowloris).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Cap on concurrent connections applied to a transport whose `connection_limit` is unset.
-/// Finite so that a flood cannot exhaust the process's file descriptors; operators can raise or
-/// lower it via `connection_limit` in the config.
-const DEFAULT_CONNECTION_LIMIT: usize = 2048;
+/// How long a QUIC client then has to open its stream, which the server only sees once the client
+/// sends its first datagram.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Pause after an `accept()` error, so that the accept loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -73,10 +66,21 @@ async fn accept_tcp(listener: &TcpListener, transport: &str) -> (TcpStream, Sock
     }
 }
 
-/// Cap on concurrent connections from a single source IP, across all transports, applied when
-/// `per_ip_connection_limit` is unset. A flood from one address (e.g. an SSH password-guessing
-/// bot) can otherwise consume the whole `connection_limit` / file-descriptor budget on its own.
-const DEFAULT_PER_IP_CONNECTION_LIMIT: usize = 64;
+/// File descriptors left for listeners, logging and the runtime when deriving the total limit.
+const RESERVED_DESCRIPTORS: u64 = 32;
+
+/// Upper bound of the total limit for huge descriptor limits. An idle session takes up to about
+/// 64 KiB, so this many take about 2 GiB.
+const MAX_TOTAL_CONNECTIONS: usize = 32_768;
+
+/// The total limit for a soft `RLIMIT_NOFILE` (`None` if unlimited). A TLS or SSH session holds two
+/// descriptors, its peer's socket and its forward socket; a QUIC session only the latter.
+fn total_connection_limit(descriptor_limit: Option<u64>) -> usize {
+    let limit = descriptor_limit.map_or(u64::MAX, |n| n.saturating_sub(RESERVED_DESCRIPTORS) / 2);
+    usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .clamp(1, MAX_TOTAL_CONNECTIONS)
+}
 
 /// How much of a connection limit QUIC peers that haven't validated their source address may take.
 /// The address can be forged, so past this share they are sent a Retry, leaving the rest to clients
@@ -85,87 +89,38 @@ fn unvalidated_share(limit: usize) -> usize {
     limit / 2
 }
 
-/// The address a peer is counted under: an IPv4-mapped IPv6 address as its IPv4 form, and any other
-/// IPv6 address as its /64, since a single host usually controls at least that much.
-fn per_ip_key(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & !u128::from(u64::MAX)).into()),
-        v4 => v4,
-    }
-}
-
-/// Tracks concurrent connections per source IP (see [`per_ip_key`]) and refuses a peer already at
-/// the limit. Shared across all transports; each accepted connection holds a [`PerIpGuard`] for its lifetime, and
-/// dropping the guard frees the slot.
+/// The limit on concurrent connections across all transports.
 #[derive(Clone)]
-struct PerIpLimiter {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+struct TotalConnections {
+    open: Arc<AtomicUsize>,
     max: usize,
 }
 
-impl PerIpLimiter {
-    /// `limit` is the configured `per_ip_connection_limit`. As with `connection_limit`, 0 refuses
-    /// every connection.
-    fn new(limit: Option<usize>) -> Self {
+impl TotalConnections {
+    fn new(max: usize) -> Self {
         Self {
-            counts: Arc::default(),
-            max: limit.unwrap_or(DEFAULT_PER_IP_CONNECTION_LIMIT),
+            open: Arc::default(),
+            max,
         }
     }
 
-    /// Whether `ip` has used up the slots open to a peer of unvalidated address.
-    fn requires_validation(&self, ip: IpAddr) -> bool {
-        let counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
-        let count = counts.get(&per_ip_key(ip)).copied().unwrap_or(0);
-        count >= unvalidated_share(self.max)
+    /// Whether the slots open to peers of unvalidated address are used up.
+    fn requires_validation(&self) -> bool {
+        self.open.load(Ordering::Relaxed) >= unvalidated_share(self.max)
     }
 
-    /// [`Self::try_acquire`] for TCP peers. Loopback peers are not limited: they are the clients of
-    /// a reverse proxy on this host (see docs/SHARING-PORT-443.md), who all share its address.
-    fn try_acquire_tcp(&self, ip: IpAddr) -> Option<PerIpGuard> {
-        if self.max > 0 && ip.to_canonical().is_loopback() {
-            // a slot of a limiter of its own
-            return Self::new(None).try_acquire(ip);
-        }
-        self.try_acquire(ip)
-    }
-
-    /// Reserve a slot for `ip`. Returns `None` if it is already at the limit.
-    fn try_acquire(&self, ip: IpAddr) -> Option<PerIpGuard> {
-        let ip = per_ip_key(ip);
-        let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
-        // only inserted on success, so that refused peers never leave an entry in the map
-        let count = counts.get(&ip).copied().unwrap_or(0);
-        if count >= self.max {
-            return None;
-        }
-        counts.insert(ip, count + 1);
-        Some(PerIpGuard {
-            counts: self.counts.clone(),
-            ip,
-        })
+    /// Reserve a slot, freed by dropping the guard. Returns `None` if all are taken.
+    fn try_acquire(&self) -> Option<OpenConnectionGuard> {
+        self.open
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                (open < self.max).then_some(open + 1)
+            })
+            .ok()?;
+        Some(OpenConnectionGuard(self.open.clone()))
     }
 }
 
-/// Releases a per-IP connection slot when dropped.
-struct PerIpGuard {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    ip: IpAddr,
-}
-
-impl Drop for PerIpGuard {
-    fn drop(&mut self) {
-        let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
-        if let Some(count) = counts.get_mut(&self.ip) {
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(&self.ip);
-            }
-        }
-    }
-}
-
-/// Counts one connection against a listener's `connection_limit` until dropped.
+/// Counts one connection against a limit until dropped.
 struct OpenConnectionGuard(Arc<AtomicUsize>);
 
 impl OpenConnectionGuard {
@@ -207,18 +162,23 @@ async fn main() -> Result<()> {
     // Launch the listener(s). A listener that fails logs and exits its own task without
     // cancelling the shared token, so the others keep serving.
     info!("starting up");
-    let per_ip = PerIpLimiter::new(config.per_ip_connection_limit);
+    let descriptor_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let connections = TotalConnections::new(total_connection_limit(descriptor_limit));
+    info!(
+        "limiting concurrent connections to {} across all transports",
+        connections.max
+    );
     let mut transport_listeners = tokio::task::JoinSet::new();
     for transport_config in config.transports {
         let cloned_token = token.clone();
         let fwd_config = config.forward.clone();
-        let per_ip = per_ip.clone();
+        let connections = connections.clone();
 
         match transport_config {
             TransportServerConfig::QuicPlain(options) => {
                 transport_listeners.spawn(async move {
                     if let Err(e) =
-                        launch_quic_listener(cloned_token, fwd_config, options, per_ip).await
+                        launch_quic_listener(cloned_token, fwd_config, options, connections).await
                     {
                         error!("quic listener failed: {e}");
                     }
@@ -227,7 +187,7 @@ async fn main() -> Result<()> {
             TransportServerConfig::TlsPlain(options) => {
                 transport_listeners.spawn(async move {
                     if let Err(e) =
-                        launch_tls_listener(cloned_token, fwd_config, options, per_ip).await
+                        launch_tls_listener(cloned_token, fwd_config, options, connections).await
                     {
                         error!("tls listener failed: {e}");
                     }
@@ -236,7 +196,7 @@ async fn main() -> Result<()> {
             TransportServerConfig::SshPlain(options) => {
                 transport_listeners.spawn(async move {
                     if let Err(e) =
-                        launch_ssh_listener(cloned_token, fwd_config, options, per_ip).await
+                        launch_ssh_listener(cloned_token, fwd_config, options, connections).await
                     {
                         error!("ssh listener failed: {e}");
                     }
@@ -282,7 +242,7 @@ async fn launch_quic_listener(
     token: CancellationToken,
     fwd_cfg: ForwardConfig,
     options: quic::ServerConfig,
-    per_ip: PerIpLimiter,
+    connections: TotalConnections,
 ) -> Result<()> {
     let endpoint = quic::create_endpoint(&options)?;
     let address = endpoint.local_addr()?;
@@ -301,11 +261,8 @@ async fn launch_quic_listener(
                 match r {
                     Some(conn)=> {
                         let open_connections = endpoint.open_connections();
-                        let connection_limit = options
-                            .connection_limit
-                            .unwrap_or(DEFAULT_CONNECTION_LIMIT);
 
-                        if open_connections >= connection_limit {
+                        if options.connection_limit.is_some_and(|n| open_connections >= n) {
                             info!("refusing due to open connection limit");
                             conn.refuse();
                         // Both sides are canonicalized: a dual-stack `[::]` listener can report an
@@ -318,33 +275,30 @@ async fn launch_quic_listener(
                             conn.refuse();
                         } else if !conn.remote_address_validated()
                             && (options.stateless_retry
-                                || open_connections >= unvalidated_share(connection_limit)
-                                || per_ip.requires_validation(conn.remote_address().ip()))
+                                || connections.requires_validation()
+                                || options
+                                    .connection_limit
+                                    .is_some_and(|n| open_connections >= unvalidated_share(n)))
                         {
                             info!("requiring connection to validate its address");
                             // a failed retry drops the connection attempt, which refuses it
                             if let Err(err) = conn.retry() {
                                 warn!("failed to send retry: {err}");
                             }
-                        } else {
+                        } else if let Some(slot) = connections.try_acquire() {
+                            let session_cancel = token.clone();
                             let client_addr = conn.remote_address();
-                            match per_ip.try_acquire(client_addr.ip()) {
-                                Some(ip_guard) => {
-                                    let session_cancel = token.clone();
-                                    let fwd = fwd_cfg.clone();
-                                    // accepts now rather than in the task, so that
-                                    // `open_connections` includes it for the next attempt
-                                    let conn = conn.into_future();
-                                    tokio::spawn(async move {
-                                        let _ip_guard = ip_guard;
-                                        handle_quic_connection(conn, client_addr, fwd, session_cancel).await;
-                                    });
-                                }
-                                None => {
-                                    info!("refusing due to per-ip connection limit");
-                                    conn.refuse();
-                                }
-                            }
+                            let fwd = fwd_cfg.clone();
+                            // accepts now rather than in the task, so that
+                            // `open_connections` includes it for the next attempt
+                            let conn = conn.into_future();
+                            tokio::spawn(async move {
+                                let _slot = slot;
+                                handle_quic_connection(conn, client_addr, fwd, session_cancel).await;
+                            });
+                        } else {
+                            info!("refusing due to total connection limit");
+                            conn.refuse();
                         }
 
                     }
@@ -360,7 +314,7 @@ async fn launch_tls_listener(
     token: CancellationToken,
     fwd_cfg: ForwardConfig,
     options: tls::ServerConfig,
-    per_ip: PerIpLimiter,
+    connections: TotalConnections,
 ) -> Result<()> {
     let acceptor =
         tls::create_listener(&options).context("failed to initialize cryptographic config")?;
@@ -380,8 +334,9 @@ async fn launch_tls_listener(
                 return Ok(())
             }
             (stream, address) = accept_tcp(&listener, "tls") => {
-                if open_connections.load(Ordering::Relaxed)
-                    >= options.connection_limit.unwrap_or(DEFAULT_CONNECTION_LIMIT)
+                if options
+                    .connection_limit
+                    .is_some_and(|n| open_connections.load(Ordering::Relaxed) >= n)
                 {
                     info!("refusing due to open connection limit");
                     continue;
@@ -390,8 +345,8 @@ async fn launch_tls_listener(
                     continue;
                 }
 
-                let Some(ip_guard) = per_ip.try_acquire_tcp(address.ip()) else {
-                    info!("refusing due to per-ip connection limit");
+                let Some(slot) = connections.try_acquire() else {
+                    info!("refusing due to total connection limit");
                     continue;
                 };
 
@@ -399,7 +354,7 @@ async fn launch_tls_listener(
                 let client_token = token.clone();
                 let fwd = fwd_cfg.clone();
                 // released on drop, when the handshake fails or the connection ends
-                let slots = (ip_guard, OpenConnectionGuard::new(open_connections.clone()));
+                let slots = (slot, OpenConnectionGuard::new(open_connections.clone()));
 
                 let fut = async move {
                     let stream = match tokio::time::timeout(
@@ -442,7 +397,7 @@ async fn launch_ssh_listener(
     token: CancellationToken,
     fwd_cfg: ForwardConfig,
     options: ssh::ServerConfig,
-    per_ip: PerIpLimiter,
+    connections: TotalConnections,
 ) -> Result<()> {
     let config =
         ssh::create_listener(&options).context("failed to initialize cryptographic config")?;
@@ -467,8 +422,9 @@ async fn launch_ssh_listener(
                 return Ok(())
             }
             (stream, address) = accept_tcp(&listener, "ssh") => {
-                if open_connections.load(Ordering::Relaxed)
-                    >= options.connection_limit.unwrap_or(DEFAULT_CONNECTION_LIMIT)
+                if options
+                    .connection_limit
+                    .is_some_and(|n| open_connections.load(Ordering::Relaxed) >= n)
                 {
                     info!("refusing due to open connection limit");
                     continue;
@@ -478,8 +434,8 @@ async fn launch_ssh_listener(
                     continue;
                 }
 
-                let Some(ip_guard) = per_ip.try_acquire_tcp(address.ip()) else {
-                    info!("refusing due to per-ip connection limit");
+                let Some(slot) = connections.try_acquire() else {
+                    info!("refusing due to total connection limit");
                     continue;
                 };
 
@@ -489,7 +445,7 @@ async fn launch_ssh_listener(
                 let fwd = fwd_cfg.clone();
                 // Both slots are handed to `ssh::accept`, which releases them when the socket is
                 // actually closed: the SSH session can outlive this task.
-                let slots = (ip_guard, OpenConnectionGuard::new(open_connections.clone()));
+                let slots = (slot, OpenConnectionGuard::new(open_connections.clone()));
 
                 tokio::spawn(async move {
                     match tokio::time::timeout(
@@ -641,10 +597,16 @@ async fn handle_quic_connection_inner(
     fwd_cfg: ForwardConfig,
     token: CancellationToken,
 ) -> Result<()> {
-    let connection = conn.await?;
+    // dropping the connection attempt closes it
+    let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn)
+        .await
+        .context("quic handshake timed out")??;
 
     info!("established");
-    let stream = connection.accept_bi().await;
+    let Ok(stream) = tokio::time::timeout(STREAM_TIMEOUT, connection.accept_bi()).await else {
+        connection.close(0u32.into(), b"timeout");
+        anyhow::bail!("timed out waiting for the client to open a stream");
+    };
     let (send, recv) = match stream {
         Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
             info!("connection closed");
@@ -674,75 +636,33 @@ async fn handle_quic_connection_inner(
 mod test {
     use super::*;
 
-    fn ip(addr: &str) -> IpAddr {
-        addr.parse().unwrap()
+    #[test]
+    fn total_limit_follows_the_descriptor_limit() {
+        for tiny in [0, 1, 32, 33, 34] {
+            assert_eq!(total_connection_limit(Some(tiny)), 1, "{tiny}");
+        }
+        assert_eq!(total_connection_limit(Some(1024)), 496);
+        assert_eq!(
+            total_connection_limit(Some(65536)),
+            32752.min(MAX_TOTAL_CONNECTIONS)
+        );
+        for huge in [Some(u64::MAX), None] {
+            assert_eq!(total_connection_limit(huge), MAX_TOTAL_CONNECTIONS);
+        }
     }
 
     #[test]
-    fn per_ip_limiter_caps_each_ip_and_frees_slots_on_drop() {
-        let limiter = PerIpLimiter::new(Some(2));
-        let first = limiter.try_acquire(ip("192.0.2.1")).unwrap();
-        // the IPv4-mapped form of the same address shares its budget
-        let _second = limiter.try_acquire(ip("::ffff:192.0.2.1")).unwrap();
-        assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
-        assert!(limiter.try_acquire(ip("192.0.2.2")).is_some());
+    fn total_connections_frees_slots_on_drop() {
+        let connections = TotalConnections::new(2);
+        assert!(!connections.requires_validation());
+        let first = connections.try_acquire().unwrap();
+        assert!(connections.requires_validation());
+        let _second = connections.try_acquire().unwrap();
+        assert!(connections.try_acquire().is_none());
 
         drop(first);
-        assert!(limiter.try_acquire(ip("192.0.2.1")).is_some());
-    }
-
-    #[test]
-    fn per_ip_limiter_defaults_when_unset() {
-        let limiter = PerIpLimiter::new(None);
-        let guards: Vec<_> = (0..DEFAULT_PER_IP_CONNECTION_LIMIT)
-            .map(|_| limiter.try_acquire(ip("192.0.2.1")).unwrap())
-            .collect();
-        assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
-
-        drop(guards);
-        assert!(limiter.counts.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn per_ip_limiter_zero_refuses_everything() {
-        let limiter = PerIpLimiter::new(Some(0));
-        assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
-        assert!(limiter.counts.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn per_ip_limiter_counts_ipv6_by_64_prefix() {
-        let limiter = PerIpLimiter::new(Some(1));
-        let _guard = limiter.try_acquire(ip("2001:db8:0:1::1")).unwrap();
-        assert!(limiter.try_acquire(ip("2001:db8:0:1:ffff::2")).is_none());
-        assert!(limiter.try_acquire(ip("2001:db8:0:2::1")).is_some());
-    }
-
-    #[test]
-    fn per_ip_limiter_exempts_tcp_peers_on_loopback() {
-        let limiter = PerIpLimiter::new(Some(1));
-        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
-            let _first = limiter.try_acquire_tcp(ip(loopback)).unwrap();
-            assert!(limiter.try_acquire_tcp(ip(loopback)).is_some());
-        }
-        let _guard = limiter.try_acquire_tcp(ip("192.0.2.1")).unwrap();
-        assert!(limiter.try_acquire_tcp(ip("192.0.2.1")).is_none());
-
-        let closed = PerIpLimiter::new(Some(0));
-        assert!(closed.try_acquire_tcp(ip("127.0.0.1")).is_none());
-    }
-
-    #[test]
-    fn unvalidated_peers_get_half_of_a_limit() {
+        assert!(connections.try_acquire().is_some());
         assert_eq!([0, 1, 2, 3, 4].map(unvalidated_share), [0, 0, 1, 1, 2]);
-
-        let limiter = PerIpLimiter::new(Some(2));
-        assert!(!limiter.requires_validation(ip("192.0.2.1")));
-        let _guard = limiter.try_acquire(ip("192.0.2.1")).unwrap();
-        assert!(limiter.requires_validation(ip("::ffff:192.0.2.1")));
-        assert!(!limiter.requires_validation(ip("192.0.2.2")));
-
-        assert!(PerIpLimiter::new(Some(1)).requires_validation(ip("192.0.2.1")));
     }
 
     /// Identity key of 32 zero bytes.
@@ -753,9 +673,26 @@ mod test {
         _stop: tokio_util::sync::DropGuard,
     }
 
+    fn forward_config() -> ForwardConfig {
+        ForwardConfig {
+            address: "127.0.0.1:9".parse().unwrap(),
+        }
+    }
+
+    fn free_address() -> SocketAddr {
+        // a port free for both UDP and TCP
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
     /// Runs `launch_quic_listener` on a free loopback port. Tests using it need the default
     /// single-threaded runtime.
-    async fn quic_listener(connection_limit: Option<usize>, per_ip_limit: usize) -> TestListener {
+    async fn quic_listener(
+        connection_limit: Option<usize>,
+        connections: &TotalConnections,
+    ) -> TestListener {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let address = std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
@@ -770,11 +707,9 @@ mod test {
         let token = CancellationToken::new();
         tokio::spawn(launch_quic_listener(
             token.clone(),
-            ForwardConfig {
-                address: "127.0.0.1:9".parse().unwrap(),
-            },
+            forward_config(),
             options,
-            PerIpLimiter::new(Some(per_ip_limit)),
+            connections.clone(),
         ));
         // lets the listener bind before anything is sent to it
         tokio::task::yield_now().await;
@@ -849,27 +784,37 @@ mod test {
         retried
     }
 
+    async fn wait_for_open(connections: &TotalConnections, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connections.open.load(Ordering::Relaxed) != count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never reached {count} open connections"));
+    }
+
     #[tokio::test]
     async fn quic_listener_sends_no_retry_when_unloaded() {
-        let server = quic_listener(None, DEFAULT_PER_IP_CONNECTION_LIMIT).await;
+        let server = quic_listener(None, &TotalConnections::new(16)).await;
         assert_eq!(send_unanswered_hellos(server.address, 1).await, [false]);
     }
 
     #[tokio::test]
-    async fn unanswered_quic_hellos_cannot_fill_the_per_ip_limit() {
+    async fn unanswered_quic_hellos_cannot_fill_the_total_limit() {
         for limit in [1, 2, 4] {
-            let server = quic_listener(None, limit).await;
+            let server = quic_listener(None, &TotalConnections::new(limit)).await;
             let retried = send_unanswered_hellos(server.address, limit * 2).await;
             connect(server.address).await.unwrap();
             let accepted = retried.iter().filter(|retry| !**retry).count();
-            assert_eq!(accepted, limit / 2, "per-ip limit {limit}");
+            assert_eq!(accepted, limit / 2, "total limit {limit}");
         }
     }
 
     #[tokio::test]
     async fn unanswered_quic_hellos_cannot_fill_the_connection_limit() {
         for limit in [1, 2, 4] {
-            let server = quic_listener(Some(limit), DEFAULT_PER_IP_CONNECTION_LIMIT).await;
+            let server = quic_listener(Some(limit), &TotalConnections::new(64)).await;
             let retried = send_unanswered_hellos(server.address, limit * 2).await;
             connect(server.address).await.unwrap();
             let accepted = retried.iter().filter(|retry| !**retry).count();
@@ -879,10 +824,100 @@ mod test {
 
     #[tokio::test]
     async fn quic_listener_with_a_zero_limit_refuses_clients() {
-        for (connection_limit, per_ip_limit) in [(Some(0), 4), (None, 0)] {
-            let server = quic_listener(connection_limit, per_ip_limit).await;
-            let err = connect(server.address).await.unwrap_err();
-            assert!(err.to_string().contains("refused"), "{err}");
-        }
+        let server = quic_listener(Some(0), &TotalConnections::new(16)).await;
+        let err = connect(server.address).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stalled_quic_handshake_is_dropped() {
+        let connections = TotalConnections::new(16);
+        let server = quic_listener(None, &connections).await;
+        send_unanswered_hellos(server.address, 1).await;
+        wait_for_open(&connections, 1).await;
+
+        tokio::time::pause();
+        tokio::time::sleep(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(connections.open.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn quic_client_that_opens_no_stream_is_dropped() {
+        let connections = TotalConnections::new(16);
+        let server = quic_listener(None, &connections).await;
+        let connection = connect(server.address).await.unwrap();
+        wait_for_open(&connections, 1).await;
+
+        // the client's keep-alives would hold the connection open for good
+        tokio::time::pause();
+        let reason = tokio::time::timeout(STREAM_TIMEOUT * 2, connection.closed())
+            .await
+            .expect("the connection was not closed");
+        assert!(
+            matches!(&reason, quinn::ConnectionError::ApplicationClosed(c) if c.reason == "timeout"),
+            "{reason}"
+        );
+        wait_for_open(&connections, 0).await;
+    }
+
+    #[tokio::test]
+    async fn total_limit_is_shared_across_transports() {
+        let connections = TotalConnections::new(1);
+        let quic = quic_listener(None, &connections).await;
+
+        let (tls_address, ssh_address) = (free_address(), free_address());
+        let token = CancellationToken::new();
+        let _stop = token.clone().drop_guard();
+        tokio::spawn(launch_tls_listener(
+            token.clone(),
+            forward_config(),
+            tls::ServerConfig {
+                listen: tls_address,
+                identity_key: Some(TEST_IDENTITY_KEY.into()),
+                ..Default::default()
+            },
+            connections.clone(),
+        ));
+        tokio::spawn(launch_ssh_listener(
+            token.clone(),
+            forward_config(),
+            ssh::ServerConfig {
+                listen: ssh_address,
+                identity_key: Some(TEST_IDENTITY_KEY.into()),
+                client_auth_key: Some(TEST_IDENTITY_KEY.into()),
+                ..Default::default()
+            },
+            connections.clone(),
+        ));
+        tokio::task::yield_now().await;
+
+        // a TLS peer that never sends a hello takes the only slot
+        let stalled = TcpStream::connect(tls_address).await.unwrap();
+        wait_for_open(&connections, 1).await;
+
+        let refused = TcpStream::connect(ssh_address).await.unwrap();
+        assert_eq!(read_first_byte(&refused).await, 0, "ssh was not refused");
+        let err = connect(quic.address).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+
+        drop(stalled);
+        wait_for_open(&connections, 0).await;
+        let accepted = TcpStream::connect(ssh_address).await.unwrap();
+        assert_eq!(read_first_byte(&accepted).await, 1, "ssh sent no banner");
+    }
+
+    /// The number of bytes read: 0 if the peer closed the connection without sending any.
+    async fn read_first_byte(stream: &TcpStream) -> usize {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                stream.readable().await.unwrap();
+                match stream.try_read(&mut [0]) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    result => return result.unwrap_or(0),
+                }
+            }
+        })
+        .await
+        .expect("nothing from the listener")
     }
 }

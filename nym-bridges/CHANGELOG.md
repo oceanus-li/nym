@@ -12,14 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `nym-bridges-types` is merged into `nym-bridges` and is no longer published. Use `nym_bridges::types` instead; the `serde` and `utoipa` features move to `nym-bridges` unchanged
 - **Breaking:** `ssh::accept` takes a new `guard` argument, held until the connection's socket is closed; callers that don't need it can pass `()`
-- **Breaking:** `PersistedServerConfig` has a new field, `per_ip_connection_limit`; code constructing it needs to set it
-- A transport with no `connection_limit` set is now capped at 2048 concurrent connections instead of being unlimited
-- Once half of `connection_limit` or `per_ip_connection_limit` is in use, the QUIC listener makes new clients validate their address with a retry, so forged source addresses cannot lock them out
+- **Breaking:** `ssh::ServerChannelStream` is now its own type rather than an alias, and dropping it ends the SSH session
+- Concurrent connections are now limited across all transports, to half of the file descriptor limit less a small reserve and at most 32768
+- Once half of that limit, or of the QUIC `connection_limit`, is in use, the QUIC listener makes new clients validate their address with a retry, so forged source addresses cannot lock them out
+- A session that gets no reply from the forward address within 30 seconds is now ended (in `forward::responder::process_udp`)
+- The QUIC listener now allows one stream per connection, the only one it reads
 - The daemon now exits non-zero when it shuts down because every transport listener has exited, and both systemd units use `Restart=on-failure`
-
-### Added
-
-- `per_ip_connection_limit` caps concurrent connections from a single client IP, or IPv6 /64, across all transports (default 64). TLS and SSH connections from loopback are exempt, for setups with a reverse proxy
 
 ### Removed
 
@@ -28,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- TLS and SSH handshakes now time out after 15 seconds, and a stalled SSH connection is closed rather than left open outside the connection limits
+- TLS, SSH and QUIC handshakes now time out after 15 seconds, and a QUIC client that opens no stream after 30. A stalled SSH connection is closed rather than left open outside the connection limits
 - Running out of file descriptors no longer stops a TLS or SSH listener, and one transport failing no longer shuts down the others
 - The packaged systemd unit raises `LimitNOFILE` to 65536 and applies its restart limit
 

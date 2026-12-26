@@ -154,6 +154,8 @@ pub fn create_endpoint(options: &ServerConfig) -> Result<quinn::Endpoint, Transp
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
     let transport_config = Arc::get_mut(&mut server_config.transport).unwrap();
     transport_config.max_concurrent_uni_streams(0_u8.into());
+    // a session uses a single stream, and data sent on others would only be buffered
+    transport_config.max_concurrent_bidi_streams(1_u8.into());
     transport_config.max_idle_timeout(Some(*QUIC_SESSION_IDLE_TIMEOUT));
 
     Ok(quinn::Endpoint::server(server_config, options.listen)?)

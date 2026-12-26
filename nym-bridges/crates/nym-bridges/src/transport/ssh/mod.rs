@@ -23,13 +23,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 use tracing::*;
 
 use crate::error::{Result, TransportError};
 use crate::transport::tls::certs::ServerConfigSource;
 
 const DEFAULT_SOCK_ADDR: &str = "[::]:4422";
+
+/// How long a session has to deliver its channel close after the server has dropped the channel
+/// stream, before its socket is shut off.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// Default user name presented/expected during SSH auth when neither side has configured one.
 /// The transport doesn't have a notion of separate users; authentication is really gated on the
@@ -66,7 +70,40 @@ const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_AUTH_ATTEMPTS: usize = 4;
 
 /// Stream produced by the server side of the transport once a client has opened a channel.
-pub type ServerChannelStream = ChannelStream<russh::server::Msg>;
+/// Dropping it ends the SSH session, whether or not the client cooperates.
+pub struct ServerChannelStream {
+    // Field order matters: the channel is closed before the session is told to end.
+    channel: ChannelStream<russh::server::Msg>,
+    _end_session: DropGuard,
+}
+
+impl AsyncRead for ServerChannelStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.channel).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ServerChannelStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.channel).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.channel).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.channel).poll_shutdown(cx)
+    }
+}
 /// Stream produced by the client side of the transport once its channel is open.
 pub type ClientChannelStream = ChannelStream<russh::client::Msg>;
 
@@ -563,9 +600,9 @@ impl<G: Unpin> AsyncWrite for AbortableStream<G> {
 ///
 /// The session's background message pump runs on its own task since it must keep running for the
 /// lifetime of the connection to drive the returned stream's I/O. Once a channel has been
-/// returned, it ends when the client disconnects or the connection fails, which may be well after
-/// the returned stream has been dropped. If this future is dropped (e.g. by a handshake timeout)
-/// or fails before then, the connection is closed.
+/// returned, it ends when the client disconnects, the connection fails, or shortly after the
+/// returned stream is dropped. If this future is dropped (e.g. by a handshake timeout) or fails
+/// before then, the connection is closed.
 ///
 /// `guard` is held for as long as the socket is open and dropped along with it, so callers can use
 /// it to account for the connection.
@@ -588,12 +625,24 @@ pub async fn accept<G: Send + Unpin + 'static>(
     // Cancels the token, closing the connection, unless disarmed below.
     let token = CancellationToken::new();
     let abort_on_drop = token.clone().drop_guard();
-    let stream = AbortableStream::new(stream, token, guard);
+    let stream = AbortableStream::new(stream, token.clone(), guard);
 
-    let running = russh::server::run_stream(config, stream, handler).await?;
+    let mut running = russh::server::run_stream(config, stream, handler).await?;
 
+    let stream_dropped = CancellationToken::new();
+    let dropped = stream_dropped.clone();
     tokio::spawn(async move {
-        if let Err(err) = running.await {
+        let result = tokio::select! {
+            result = &mut running => result,
+            _ = async {
+                dropped.cancelled().await;
+                tokio::time::sleep(CLOSE_GRACE).await;
+            } => {
+                token.cancel();
+                running.await
+            }
+        };
+        if let Err(err) = result {
             // This fires on ordinary disconnects too (e.g. "early eof" once a client is simply
             // done), not just failures, so the peer's IP is deliberately not logged here - only
             // in `ConnectionHandler`'s auth callbacks, which run exclusively on rejected auth.
@@ -608,7 +657,10 @@ pub async fn accept<G: Send + Unpin + 'static>(
     // The connection is established; from here on it lives until the session ends.
     abort_on_drop.disarm();
 
-    Ok(channel.into_stream())
+    Ok(ServerChannelStream {
+        channel: channel.into_stream(),
+        _end_session: stream_dropped.drop_guard(),
+    })
 }
 
 // ====================================[ Client Side ]====================================

@@ -25,7 +25,10 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -53,6 +56,10 @@ const LENGTH_DELIMITER_BYTELEN: usize = 2;
 /// How long [`initiator::process_udp`] waits for the first datagram (used to
 /// discover the peer address) before giving up.
 const INITIAL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long [`responder::process_udp`] waits for anything back from the forward address before
+/// ending the session. WireGuard does not answer a peer without a valid key, so a session with no
+/// reply is idle or junk.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the closing close_notify (or transport equivalent) gets before giving up on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -95,16 +102,23 @@ impl UdpPeer for ConnectedPeer {
 /// The socket is shared across multiple peer sessions, so datagrams must be
 /// explicitly addressed and filtered by source -- used by [`responder`], where one
 /// socket multiplexes many sessions.
-struct SharedPeer;
+struct SharedPeer {
+    /// Set once a datagram has arrived from the forward address.
+    replied: Arc<AtomicBool>,
+}
 
 impl UdpPeer for SharedPeer {
     async fn recv(
         &self,
         sock: &UdpSocket,
         buf: &mut BytesMut,
-        _fwd_addr: SocketAddr,
+        fwd_addr: SocketAddr,
     ) -> io::Result<(usize, SocketAddr)> {
-        sock.recv_buf_from(buf).await
+        let (len, src) = sock.recv_buf_from(buf).await?;
+        if address_match(fwd_addr, src) {
+            self.replied.store(true, Ordering::Relaxed);
+        }
+        Ok((len, src))
     }
 
     async fn send(&self, sock: &UdpSocket, data: &[u8], dest: SocketAddr) -> io::Result<usize> {
@@ -579,7 +593,8 @@ pub mod responder {
     ///
     /// Unlike [`initiator::process_udp`], both peer addresses are already known
     /// (from `session`), so this immediately spawns the steady-state forwarding
-    /// tasks and waits for both to complete or `token` to be cancelled.
+    /// tasks and waits for both to complete or `token` to be cancelled. If nothing has arrived
+    /// from the forward address within 30 seconds, the session is ended.
     pub async fn process_udp<R, W>(
         rd: R,
         wr: W,
@@ -604,9 +619,28 @@ pub mod responder {
             .length_field_length(LENGTH_DELIMITER_BYTELEN)
             .new_read(LoggingIo::new(rd, "".into()));
 
-        run_forward_pair(
+        let replied = Arc::new(AtomicBool::new(false));
+        let reply_check = {
+            let replied = replied.clone();
+            let token = token.clone();
+            async move {
+                tokio::select! {
+                    _ = token.cancelled() => {}
+                    _ = tokio::time::sleep(REPLY_TIMEOUT) => {
+                        if !replied.load(Ordering::Relaxed) {
+                            info!("no reply from {fw_addr}, ending session");
+                            token.cancel();
+                        }
+                    }
+                }
+            }
+        };
+
+        let forward = run_forward_pair(
             udp_to_transport_task(
-                SharedPeer,
+                SharedPeer {
+                    replied: replied.clone(),
+                },
                 sock.clone(),
                 framed_writer,
                 fw_addr,
@@ -615,7 +649,7 @@ pub mod responder {
                 token.clone(),
             ),
             transport_to_udp_task(
-                SharedPeer,
+                SharedPeer { replied },
                 framed_reader,
                 sock.clone(),
                 fw_addr,
@@ -623,8 +657,8 @@ pub mod responder {
                 token.clone(),
             ),
             token,
-        )
-        .await;
+        );
+        tokio::join!(forward, reply_check);
 
         drop(sock);
     }
@@ -698,6 +732,58 @@ pub mod responder {
     mod test {
         use super::*;
         use std::net::SocketAddr;
+        use tokio::io::{AsyncReadExt, DuplexStream};
+        use tokio::time::Instant;
+
+        /// A responder session forwarding to `wireguard`, returning the client's end of the
+        /// transport, the address of the forward socket and the session's task.
+        async fn session(
+            wireguard: &UdpSocket,
+            token: &CancellationToken,
+        ) -> (DuplexStream, SocketAddr, JoinHandle<()>) {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let sock_addr = sock.local_addr().unwrap();
+            let fwd_addr = wireguard.local_addr().unwrap();
+            let (client, server) = tokio::io::duplex(1024);
+            let (rd, wr) = tokio::io::split(server);
+            let session = Session::new(&fwd_addr, &"192.0.2.1:1000".parse().unwrap());
+            let task = tokio::spawn(process_udp(rd, wr, sock, session, 1500, token.clone()));
+            (client, sock_addr, task)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn session_without_a_reply_is_ended() {
+            let wireguard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let token = CancellationToken::new();
+            let started = Instant::now();
+            let (mut client, _, task) = session(&wireguard, &token).await;
+
+            tokio::time::timeout(REPLY_TIMEOUT * 2, task)
+                .await
+                .expect("session was not ended")
+                .unwrap();
+            assert!(started.elapsed() >= REPLY_TIMEOUT);
+            // the transport was released
+            assert_eq!(client.read(&mut [0; 16]).await.unwrap(), 0);
+        }
+
+        #[tokio::test]
+        async fn session_with_one_reply_stays_open() {
+            let wireguard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let token = CancellationToken::new();
+            let (mut client, sock_addr, task) = session(&wireguard, &token).await;
+
+            wireguard.send_to(b"hi", sock_addr).await.unwrap();
+            let mut frame = [0; 4];
+            client.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame, b"\0\x02hi");
+
+            tokio::time::pause();
+            tokio::time::sleep(REPLY_TIMEOUT * 10).await;
+            assert!(!task.is_finished());
+            token.cancel();
+            task.await.unwrap();
+        }
 
         #[test]
         fn addr_equality() {
