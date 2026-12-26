@@ -9,6 +9,7 @@ use tracing::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{
+    future::IntoFuture,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     time::Duration,
@@ -79,6 +80,13 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
 /// bot) can otherwise consume the whole `connection_limit` / file-descriptor budget on its own.
 const DEFAULT_PER_IP_CONNECTION_LIMIT: usize = 64;
 
+/// How much of a connection limit QUIC peers that haven't validated their source address may take.
+/// The address can be forged, so past this share they are sent a Retry, leaving the rest to clients
+/// that have proved they receive at theirs.
+fn unvalidated_share(limit: usize) -> usize {
+    limit / 2
+}
+
 /// Tracks concurrent connections per source IP and refuses a peer already at the limit. Shared
 /// across all transports; each accepted connection holds a [`PerIpGuard`] for its lifetime, and
 /// dropping the guard frees the slot.
@@ -96,6 +104,13 @@ impl PerIpLimiter {
             counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             max: limit.unwrap_or(DEFAULT_PER_IP_CONNECTION_LIMIT),
         }
+    }
+
+    /// Whether `ip` has used up the slots open to a peer of unvalidated address.
+    fn requires_validation(&self, ip: IpAddr) -> bool {
+        let counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
+        let count = counts.get(&ip.to_canonical()).copied().unwrap_or(0);
+        count >= unvalidated_share(self.max)
     }
 
     /// Reserve a slot for `ip` (canonicalized so an IPv4 peer and its IPv4-mapped IPv6 form share
@@ -286,12 +301,12 @@ async fn launch_quic_listener(
             r = endpoint.accept() => {
                 match r {
                     Some(conn)=> {
+                        let open_connections = endpoint.open_connections();
+                        let connection_limit = options
+                            .connection_limit
+                            .unwrap_or(DEFAULT_CONNECTION_LIMIT);
 
-                        if endpoint.open_connections()
-                            >= options
-                                .connection_limit
-                                .unwrap_or(DEFAULT_CONNECTION_LIMIT)
-                        {
+                        if open_connections >= connection_limit {
                             info!("refusing due to open connection limit");
                             conn.refuse();
                         // Both sides are canonicalized: a dual-stack `[::]` listener can report an
@@ -302,15 +317,25 @@ async fn launch_quic_listener(
                         {
                             info!("refusing blocked client IP address");
                             conn.refuse();
-                        } else if options.stateless_retry && !conn.remote_address_validated() {
+                        } else if !conn.remote_address_validated()
+                            && (options.stateless_retry
+                                || open_connections >= unvalidated_share(connection_limit)
+                                || per_ip.requires_validation(conn.remote_address().ip()))
+                        {
                             info!("requiring connection to validate its address");
-                            conn.retry().unwrap();
+                            // a failed retry drops the connection attempt, which refuses it
+                            if let Err(err) = conn.retry() {
+                                warn!("failed to send retry: {err}");
+                            }
                         } else {
                             let client_addr = conn.remote_address();
                             match per_ip.try_acquire(client_addr.ip()) {
                                 Some(ip_guard) => {
                                     let session_cancel = token.clone();
                                     let fwd = fwd_cfg.clone();
+                                    // accepts now rather than in the task, so that
+                                    // `open_connections` includes it for the next attempt
+                                    let conn = conn.into_future();
                                     tokio::spawn(async move {
                                         let _ip_guard = ip_guard;
                                         handle_quic_connection(conn, client_addr, fwd, session_cancel).await;
@@ -616,7 +641,7 @@ async fn handle_tls_connection_inner(
 }
 
 pub async fn handle_quic_connection(
-    conn: quinn::Incoming,
+    conn: quinn::IncomingFuture,
     transport_client_addr: SocketAddr,
     fwd_cfg: ForwardConfig,
     token: CancellationToken,
@@ -641,7 +666,7 @@ pub async fn handle_quic_connection(
 /// Listen for one stream open in the established Quic connection and bidirectionally proxy the
 /// traffic.
 async fn handle_quic_connection_inner(
-    conn: quinn::Incoming,
+    conn: quinn::IncomingFuture,
     session: Session,
     fwd_cfg: ForwardConfig,
     token: CancellationToken,
@@ -713,5 +738,159 @@ mod test {
         let limiter = PerIpLimiter::new(Some(0));
         assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
         assert!(limiter.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unvalidated_peers_get_half_of_a_limit() {
+        assert_eq!([0, 1, 2, 3, 4].map(unvalidated_share), [0, 0, 1, 1, 2]);
+
+        let limiter = PerIpLimiter::new(Some(2));
+        assert!(!limiter.requires_validation(ip("192.0.2.1")));
+        let _guard = limiter.try_acquire(ip("192.0.2.1")).unwrap();
+        assert!(limiter.requires_validation(ip("::ffff:192.0.2.1")));
+        assert!(!limiter.requires_validation(ip("192.0.2.2")));
+
+        assert!(PerIpLimiter::new(Some(1)).requires_validation(ip("192.0.2.1")));
+    }
+
+    /// Identity key of 32 zero bytes.
+    const TEST_IDENTITY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    struct TestListener {
+        address: SocketAddr,
+        _stop: tokio_util::sync::DropGuard,
+    }
+
+    /// Runs `launch_quic_listener` on a free loopback port. Tests using it need the default
+    /// single-threaded runtime.
+    async fn quic_listener(connection_limit: Option<usize>, per_ip_limit: usize) -> TestListener {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let address = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let options = quic::ServerConfig {
+            listen: address,
+            connection_limit,
+            identity_key: Some(TEST_IDENTITY_KEY.into()),
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        tokio::spawn(launch_quic_listener(
+            token.clone(),
+            ForwardConfig {
+                address: "127.0.0.1:9".parse().unwrap(),
+            },
+            options,
+            PerIpLimiter::new(Some(per_ip_limit)),
+        ));
+        // lets the listener bind before anything is sent to it
+        tokio::task::yield_now().await;
+        TestListener {
+            address,
+            _stop: token.drop_guard(),
+        }
+    }
+
+    async fn connect(address: SocketAddr) -> Result<quinn::Connection> {
+        let id_pubkey = quic::ServerConfig {
+            identity_key: Some(TEST_IDENTITY_KEY.into()),
+            ..Default::default()
+        }
+        .get_id_pubkey()?;
+        let options = quic::ClientOptions {
+            addresses: vec![address],
+            host: Some(nym_bridges::disguise::disguise_host(&id_pubkey)),
+            id_pubkey,
+        };
+        Ok(quic::transport_conn(&options, |_| {}, Duration::from_secs(1)).await?)
+    }
+
+    /// The datagrams a real client opens a connection with.
+    async fn first_flight() -> Vec<Vec<u8>> {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::spawn(connect(sink.local_addr().unwrap()));
+        let mut buf = [0; 2048];
+        let mut len = sink.recv(&mut buf).await.unwrap();
+        let mut flight = Vec::new();
+        loop {
+            flight.push(buf[..len].to_vec());
+            match tokio::time::timeout(Duration::from_millis(100), sink.recv(&mut buf)).await {
+                Ok(next) => len = next.unwrap(),
+                Err(_) => break,
+            }
+        }
+        client.abort();
+        flight
+    }
+
+    /// Opens `count` connections from 127.0.0.1 that never answer the server, which is all it sees
+    /// of a forged source address. Returns whether each was answered with a Retry.
+    async fn send_unanswered_hellos(server: SocketAddr, count: usize) -> Vec<bool> {
+        let mut flights = Vec::new();
+        for _ in 0..count {
+            flights.push(first_flight().await);
+        }
+        // sent without yielding, so the listener finds them all queued at once
+        let sockets: Vec<_> = flights
+            .iter()
+            .map(|flight| {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                for datagram in flight {
+                    socket.send_to(datagram, server).unwrap();
+                }
+                socket.set_nonblocking(true).unwrap();
+                tokio::net::UdpSocket::from_std(socket).unwrap()
+            })
+            .collect();
+
+        let mut retried = Vec::new();
+        for socket in sockets {
+            let mut buf = [0; 2048];
+            tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buf))
+                .await
+                .expect("no reply from the listener")
+                .unwrap();
+            // long header packet of type Retry
+            retried.push(buf[0] & 0xb0 == 0xb0);
+        }
+        retried
+    }
+
+    #[tokio::test]
+    async fn quic_listener_sends_no_retry_when_unloaded() {
+        let server = quic_listener(None, DEFAULT_PER_IP_CONNECTION_LIMIT).await;
+        assert_eq!(send_unanswered_hellos(server.address, 1).await, [false]);
+    }
+
+    #[tokio::test]
+    async fn unanswered_quic_hellos_cannot_fill_the_per_ip_limit() {
+        for limit in [1, 2, 4] {
+            let server = quic_listener(None, limit).await;
+            let retried = send_unanswered_hellos(server.address, limit * 2).await;
+            connect(server.address).await.unwrap();
+            let accepted = retried.iter().filter(|retry| !**retry).count();
+            assert_eq!(accepted, limit / 2, "per-ip limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_quic_hellos_cannot_fill_the_connection_limit() {
+        for limit in [1, 2, 4] {
+            let server = quic_listener(Some(limit), DEFAULT_PER_IP_CONNECTION_LIMIT).await;
+            let retried = send_unanswered_hellos(server.address, limit * 2).await;
+            connect(server.address).await.unwrap();
+            let accepted = retried.iter().filter(|retry| !**retry).count();
+            assert_eq!(accepted, limit / 2, "connection limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_listener_with_a_zero_limit_refuses_clients() {
+        for (connection_limit, per_ip_limit) in [(Some(0), 4), (None, 0)] {
+            let server = quic_listener(connection_limit, per_ip_limit).await;
+            let err = connect(server.address).await.unwrap_err();
+            assert!(err.to_string().contains("refused"), "{err}");
+        }
     }
 }

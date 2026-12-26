@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `ssh::accept` takes a new `guard` argument, held until the connection's socket is closed; callers that don't need it can pass `()`
 - **Breaking:** `PersistedServerConfig` has a new field, `per_ip_connection_limit`; code constructing it needs to set it
 - A transport with no `connection_limit` set is now capped at 2048 concurrent connections instead of being unlimited
+- Once half of `connection_limit` or `per_ip_connection_limit` is in use, the QUIC listener makes new clients validate their address with a retry, so forged source addresses cannot lock them out
 - The daemon now exits non-zero when it shuts down because every transport listener has exited, and both systemd units use `Restart=on-failure`
 
 ### Added
