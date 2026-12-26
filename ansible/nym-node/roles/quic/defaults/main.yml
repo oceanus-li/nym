@@ -1,0 +1,7 @@
+---
+# systemd drop-in keeping nym-bridge running, whichever unit file is installed
+nym_bridge_start_limit_interval_sec: 300
+nym_bridge_start_limit_burst: 5
+nym_bridge_limit_nofile: 65536
+nym_bridge_restart: "always"
+nym_bridge_restart_sec: 10

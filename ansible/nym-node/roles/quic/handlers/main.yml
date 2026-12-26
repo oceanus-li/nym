@@ -1,0 +1,11 @@
+---
+# The bridge script already restarts nym-bridge, so after it has run successfully
+# only make sure the service is up. Without it (--tags quic_stay_up), restart.
+- name: Apply nym-bridge drop-in
+  systemd:
+    name: nym-bridge
+    daemon_reload: yes
+    state: >-
+      {{ 'started' if (quic_bridge_setup is defined
+         and quic_bridge_setup is success
+         and quic_bridge_setup is not skipped) else 'restarted' }}

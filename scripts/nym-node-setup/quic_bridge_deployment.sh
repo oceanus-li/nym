@@ -433,6 +433,11 @@ create_bridge_service() {
 Description=Nym QUIC Bridge
 After=network-online.target
 Wants=network-online.target
+# Cap restarts so a crash-looping bridge lands in "failed" instead of restarting forever.
+# These MUST be in [Unit] (systemd ignores StartLimit* in [Service]); the interval is kept
+# well above 5 x RestartSec so the burst can actually be reached.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

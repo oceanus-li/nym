@@ -1,0 +1,8 @@
+[Unit]
+StartLimitIntervalSec={{ nym_bridge_start_limit_interval_sec }}
+StartLimitBurst={{ nym_bridge_start_limit_burst }}
+
+[Service]
+LimitNOFILE={{ nym_bridge_limit_nofile }}
+Restart={{ nym_bridge_restart }}
+RestartSec={{ nym_bridge_restart_sec }}
