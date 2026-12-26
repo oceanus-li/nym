@@ -1,14 +1,15 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use nym_bin_common::bin_info;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
 use tracing::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::{
+    collections::HashMap,
     future::IntoFuture,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -46,10 +47,8 @@ fn pretty_build_info_static() -> &'static str {
     PRETTY_BUILD_INFORMATION.get_or_init(|| bin_info!().pretty_print())
 }
 
-/// Maximum time a peer is given to complete its TLS or SSH handshake before being dropped.
-/// Without this, an unauthenticated peer can open a TCP connection and stall mid-handshake,
-/// tying up a task and a file descriptor indefinitely (a slowloris: the TLS/SSH accept paths
-/// otherwise have no pre-auth timeout).
+/// How long a peer has to complete its TLS or SSH handshake, so that stalling mid-handshake
+/// cannot tie up a task and a file descriptor indefinitely (slowloris).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Cap on concurrent connections applied to a transport whose `connection_limit` is unset.
@@ -57,22 +56,21 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// lower it via `connection_limit` in the config.
 const DEFAULT_CONNECTION_LIMIT: usize = 2048;
 
-/// How long to back off after a transient `accept()` error before trying again, so the accept
-/// loop neither spins hot nor tears the listener down over recoverable resource pressure.
+/// Pause after an `accept()` error, so that the accept loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Classifies an `accept()` error as transient (recoverable) rather than fatal.
-///
-/// `ECONNABORTED`/`EINTR` are always recoverable. `EMFILE`(24)/`ENFILE`(23)/`ENOBUFS`(105) are
-/// resource-pressure errors (e.g. a slowloris exhausting file descriptors) that must degrade the
-/// listener gracefully instead of stopping it for good. Errno values are matched directly because
-/// the standard library maps EMFILE/ENFILE to `ErrorKind::Uncategorized`.
-fn is_transient_accept_error(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind;
-    matches!(
-        e.kind(),
-        ErrorKind::ConnectionAborted | ErrorKind::Interrupted
-    ) || matches!(e.raw_os_error(), Some(23) | Some(24) | Some(105))
+/// Accepts a connection. Errors are retried after a pause: they come from the peer or from resource
+/// pressure such as file descriptor exhaustion, and returning them would stop the listener for good.
+async fn accept_tcp(listener: &TcpListener, transport: &str) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(e) => {
+                warn!("accept error on {transport} listener: {e}; backing off");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+            }
+        }
+    }
 }
 
 /// Cap on concurrent connections from a single source IP, across all transports, applied when
@@ -92,7 +90,7 @@ fn unvalidated_share(limit: usize) -> usize {
 /// dropping the guard frees the slot.
 #[derive(Clone)]
 struct PerIpLimiter {
-    counts: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max: usize,
 }
 
@@ -101,7 +99,7 @@ impl PerIpLimiter {
     /// every connection.
     fn new(limit: Option<usize>) -> Self {
         Self {
-            counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            counts: Arc::default(),
             max: limit.unwrap_or(DEFAULT_PER_IP_CONNECTION_LIMIT),
         }
     }
@@ -114,20 +112,16 @@ impl PerIpLimiter {
     }
 
     /// Reserve a slot for `ip` (canonicalized so an IPv4 peer and its IPv4-mapped IPv6 form share
-    /// one budget, matching the `block` comparison elsewhere). Returns `None` if the IP is already
-    /// at the limit.
+    /// one budget). Returns `None` if the IP is already at the limit.
     fn try_acquire(&self, ip: IpAddr) -> Option<PerIpGuard> {
-        // Checked first so that refused peers never leave an entry in the map.
-        if self.max == 0 {
-            return None;
-        }
         let ip = ip.to_canonical();
         let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
-        let count = counts.entry(ip).or_insert(0);
-        if *count >= self.max {
+        // only inserted on success, so that refused peers never leave an entry in the map
+        let count = counts.get(&ip).copied().unwrap_or(0);
+        if count >= self.max {
             return None;
         }
-        *count += 1;
+        counts.insert(ip, count + 1);
         Some(PerIpGuard {
             counts: self.counts.clone(),
             ip,
@@ -137,7 +131,7 @@ impl PerIpLimiter {
 
 /// Releases a per-IP connection slot when dropped.
 struct PerIpGuard {
-    counts: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip: IpAddr,
 }
 
@@ -169,13 +163,6 @@ impl Drop for OpenConnectionGuard {
     }
 }
 
-/// Completes once every transport listener task has finished (the set is empty). While at least
-/// one listener is still running this stays pending, so a single transport failing does not bring
-/// the daemon down -- only the loss of the last one does.
-async fn wait_until_all_transports_exit(set: &mut tokio::task::JoinSet<()>) {
-    while set.join_next().await.is_some() {}
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -199,9 +186,8 @@ async fn main() -> Result<()> {
     // Setup for graceful shutdown
     let token = CancellationToken::new();
 
-    // Launch the listener(s). Each runs independently: a listener that fails logs and exits its
-    // own task without cancelling the shared token, so one transport going down leaves the others
-    // serving (see `wait_until_all_transports_exit`).
+    // Launch the listener(s). A listener that fails logs and exits its own task without
+    // cancelling the shared token, so the others keep serving.
     info!("starting up");
     let per_ip = PerIpLimiter::new(config.per_ip_connection_limit);
     let mut transport_listeners = tokio::task::JoinSet::new();
@@ -242,10 +228,8 @@ async fn main() -> Result<()> {
     }
 
     info!("local forward running, waiting for shutdown");
-    // ctrl_c is a clean, operator-initiated shutdown (exit 0). A cancelled token or every
-    // transport exiting on its own is an internal failure that must surface as a non-zero exit,
-    // so systemd's `Restart=on-failure` actually fires instead of the daemon looking like it
-    // stopped cleanly.
+    // ctrl_c is a clean, operator-initiated shutdown (exit 0). Anything else is an internal
+    // failure that must exit non-zero, so that systemd's `Restart=on-failure` fires.
     let internal_failure = tokio::select! {
         signal = signal::ctrl_c() => {
             match signal{
@@ -259,11 +243,8 @@ async fn main() -> Result<()> {
             }
             false
         }
-        _ = token.cancelled() => {
-            warn!("shutting down due to internal error");
-            true
-        }
-        _ = wait_until_all_transports_exit(&mut transport_listeners) => {
+        // pending while any listener is still running
+        _ = async { while transport_listeners.join_next().await.is_some() {} } => {
             error!("all transport listeners have exited; nothing left to serve");
             token.cancel();
             true
@@ -365,12 +346,10 @@ async fn launch_tls_listener(
     let acceptor =
         tls::create_listener(&options).context("failed to initialize cryptographic config")?;
 
-    let listener = tokio::net::TcpListener::bind(&options.listen).await?;
+    let listener = TcpListener::bind(&options.listen).await?;
     tracing::info!("tls transport listening on {}", &options.listen);
 
-    // Counted up on accept, down when the connection's task finishes. A panic inside the
-    // connection-handling task (none are known today - no unwrap/expect in that path) would
-    // leak one count permanently rather than double-free it; accepted as a known limitation.
+    // Counted up on accept, down when the connection's task finishes.
     let open_connections = Arc::new(AtomicUsize::new(0));
 
     loop {
@@ -381,19 +360,7 @@ async fn launch_tls_listener(
                 info!("tls listener shutting down");
                 return Ok(())
             }
-            res = listener.accept() => {
-                let (stream, address) = match res {
-                    Ok(pair) => pair,
-                    Err(e) if is_transient_accept_error(&e) => {
-                        // Recoverable resource pressure (e.g. fd exhaustion from a slowloris).
-                        // Back off and keep serving: returning would stop this listener for good.
-                        warn!("transient accept error on tls listener: {e}; backing off");
-                        tokio::time::sleep(ACCEPT_BACKOFF).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-
+            (stream, address) = accept_tcp(&listener, "tls") => {
                 if open_connections.load(Ordering::Relaxed)
                     >= options.connection_limit.unwrap_or(DEFAULT_CONNECTION_LIMIT)
                 {
@@ -412,8 +379,8 @@ async fn launch_tls_listener(
                 let acceptor = acceptor.clone();
                 let client_token = token.clone();
                 let fwd = fwd_cfg.clone();
-                let open_connections = open_connections.clone();
-                open_connections.fetch_add(1, Ordering::Relaxed);
+                // released on drop, when the handshake fails or the connection ends
+                let slots = (ip_guard, OpenConnectionGuard::new(open_connections.clone()));
 
                 let fut = async move {
                     let stream = match tokio::time::timeout(
@@ -425,22 +392,18 @@ async fn launch_tls_listener(
                         Ok(Ok(stream)) => stream,
                         Ok(Err(e)) => {
                             warn!("tls handshake failed from {address}: {e}");
-                            open_connections.fetch_sub(1, Ordering::Relaxed);
                             return Ok(());
                         }
                         Err(_elapsed) => {
                             warn!("tls handshake timed out from {address}");
-                            open_connections.fetch_sub(1, Ordering::Relaxed);
                             return Ok(());
                         }
                     };
                     let session_cancel = client_token;
 
                     tokio::spawn(async move {
-                        // Hold the per-IP slot for the whole connection; released on drop.
-                        let _ip_guard = ip_guard;
+                        let _slots = slots;
                         handle_tls_connection(stream, address, fwd, session_cancel).await;
-                        open_connections.fetch_sub(1, Ordering::Relaxed);
                     });
 
                     Ok(()) as Result<()>
@@ -469,7 +432,7 @@ async fn launch_ssh_listener(
         .client_auth_pubkey()
         .context("failed to derive expected client public key")?;
 
-    let listener = tokio::net::TcpListener::bind(&options.listen).await?;
+    let listener = TcpListener::bind(&options.listen).await?;
     tracing::info!("ssh transport listening on {}", &options.listen);
 
     // Counted up on accept, down when the connection's socket is dropped (see
@@ -484,19 +447,7 @@ async fn launch_ssh_listener(
                 info!("ssh listener shutting down");
                 return Ok(())
             }
-            res = listener.accept() => {
-                let (stream, address) = match res {
-                    Ok(pair) => pair,
-                    Err(e) if is_transient_accept_error(&e) => {
-                        // Recoverable resource pressure (e.g. fd exhaustion from a slowloris).
-                        // Back off and keep serving: returning would stop this listener for good.
-                        warn!("transient accept error on ssh listener: {e}; backing off");
-                        tokio::time::sleep(ACCEPT_BACKOFF).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-
+            (stream, address) = accept_tcp(&listener, "ssh") => {
                 if open_connections.load(Ordering::Relaxed)
                     >= options.connection_limit.unwrap_or(DEFAULT_CONNECTION_LIMIT)
                 {
