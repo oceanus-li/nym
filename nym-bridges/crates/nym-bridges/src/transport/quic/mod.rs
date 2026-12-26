@@ -156,6 +156,8 @@ pub fn create_endpoint(options: &ServerConfig) -> Result<quinn::Endpoint, Transp
     transport_config.max_concurrent_uni_streams(0_u8.into());
     // a session uses a single stream, and data sent on others would only be buffered
     transport_config.max_concurrent_bidi_streams(1_u8.into());
+    // nothing reads QUIC datagrams, so do not buffer any
+    transport_config.datagram_receive_buffer_size(None);
     transport_config.max_idle_timeout(Some(*QUIC_SESSION_IDLE_TIMEOUT));
 
     Ok(quinn::Endpoint::server(server_config, options.listen)?)

@@ -1186,6 +1186,12 @@ async fn accept_silent_client() -> (
 }
 
 #[tokio::test]
+async fn second_channel_is_refused() {
+    let (_stream, handle, _channel, _closed) = accept_silent_client().await;
+    assert!(handle.channel_open_session().await.is_err());
+}
+
+#[tokio::test]
 async fn dropping_the_server_stream_closes_the_socket() {
     let (stream, _handle, _channel, closed) = accept_silent_client().await;
     drop(stream);
@@ -1216,7 +1222,7 @@ async fn session_without_a_reply_closes_the_socket() {
 
     // skips the wait for a reply
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::advance(crate::forward::REPLY_TIMEOUT + Duration::from_secs(1)).await;
     tokio::time::resume();
 
     tokio::time::timeout(CLOSE_GRACE * 5, async {

@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `ssh::ServerChannelStream` is now its own type rather than an alias, and dropping it ends the SSH session
 - Concurrent connections are now limited across all transports, to half of the file descriptor limit less a small reserve and at most 32768
 - Once half of that limit, or of the QUIC `connection_limit`, is in use, the QUIC listener makes new clients validate their address with a retry, so forged source addresses cannot lock them out
-- A session that gets no reply from the forward address within 30 seconds is now ended (in `forward::responder::process_udp`)
-- The QUIC listener now allows one stream per connection, the only one it reads
+- A session that gets no reply from the forward address within 180 seconds is now ended (in `forward::responder::process_udp`)
+- The QUIC listener now allows one stream and no datagrams, and the SSH listener one channel, per connection: the only ones they read
 - The daemon now exits non-zero when it shuts down because every transport listener has exited, and both systemd units use `Restart=on-failure`
 
 ### Removed
@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - TLS, SSH and QUIC handshakes now time out after 15 seconds, and a QUIC client that opens no stream after 30. A stalled SSH connection is closed rather than left open outside the connection limits
 - Running out of file descriptors no longer stops a TLS or SSH listener, and one transport failing no longer shuts down the others
+- A TLS client that vanished without closing its connection is now detected by TCP keepalive
+- `upgrade-nym-bridge.sh` and `add-stealth-ports.sh` check that `nym-bridge` itself listens on each port, and their rollback restarts the bridge even after it hit its restart limit
 - The packaged systemd unit raises `LimitNOFILE` to 65536 and applies its restart limit
 
 ## [0.4.0] - 2026-11-23

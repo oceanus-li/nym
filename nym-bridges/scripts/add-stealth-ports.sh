@@ -102,6 +102,8 @@ cp -a /etc/nym "$BAK"
 rollback() {
   echo "FAILED: restoring $BAK and restarting nym-bridge" >&2
   cp -a "$BAK"/. /etc/nym/ || true
+  # also clears the restart limit that a failing bridge may have reached
+  systemctl reset-failed nym-bridge 2>/dev/null || true
   systemctl restart nym-bridge || true
 }
 trap rollback ERR
@@ -138,7 +140,8 @@ for _ in $(seq 15); do
   while read -r t port; do
     [[ -n "$port" ]] || continue
     flag=t; [[ "$t" == quic_plain ]] && flag=u
-    ss -ln"$flag"p 2>/dev/null | grep -q ":$port " || missing="not listening on $t port $port"
+    listening="$(ss -ln"$flag"p 2>/dev/null || true)"
+    grep ":$port " <<< "$listening" | grep -q '"nym-bridge"' || missing="nym-bridge not listening on $t port $port"
   done <<< "$(list_ports "$CONF")"
   [[ -z "$missing" ]] && break
 done

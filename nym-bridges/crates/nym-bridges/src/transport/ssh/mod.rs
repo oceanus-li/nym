@@ -423,10 +423,13 @@ impl russh::server::Handler for ConnectionHandler {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> std::result::Result<(), Self::Error> {
+        // only the first channel is used
+        let Some(tx) = self.channel_tx.take() else {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
         reply.accept().await;
-        if let Some(tx) = self.channel_tx.take() {
-            let _ = tx.send(channel);
-        }
+        let _ = tx.send(channel);
         Ok(())
     }
 

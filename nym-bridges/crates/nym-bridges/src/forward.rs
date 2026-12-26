@@ -58,8 +58,10 @@ const LENGTH_DELIMITER_BYTELEN: usize = 2;
 const INITIAL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long [`responder::process_udp`] waits for anything back from the forward address before
 /// ending the session. WireGuard does not answer a peer without a valid key, so a session with no
-/// reply is idle or junk.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// reply is idle or junk. A tunnel that moved to a new bridge connection may only send keepalives,
+/// which get no answer either, but its keys expire after 180 seconds (`REJECT_AFTER_TIME`), and
+/// the handshake that replaces them does.
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long the closing close_notify (or transport equivalent) gets before giving up on it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -594,7 +596,7 @@ pub mod responder {
     /// Unlike [`initiator::process_udp`], both peer addresses are already known
     /// (from `session`), so this immediately spawns the steady-state forwarding
     /// tasks and waits for both to complete or `token` to be cancelled. If nothing has arrived
-    /// from the forward address within 30 seconds, the session is ended.
+    /// from the forward address within 180 seconds, the session is ended.
     pub async fn process_udp<R, W>(
         rd: R,
         wr: W,

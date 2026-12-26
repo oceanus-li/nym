@@ -1803,6 +1803,7 @@ dependencies = [
  "quinn",
  "rustix",
  "rustls",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-util",

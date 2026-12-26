@@ -90,6 +90,8 @@ rollback() {
   for b in nym-bridge bridge-cfg; do
     if [[ -e "/usr/local/bin/$b.old" ]]; then mv -f "/usr/local/bin/$b.old" "/usr/local/bin/$b" || true; fi
   done
+  # also clears the restart limit that a failing bridge may have reached
+  systemctl reset-failed nym-bridge 2>/dev/null || true
   systemctl restart nym-bridge || true
 }
 trap rollback ERR
@@ -175,7 +177,7 @@ for _ in $(seq 15); do
     [[ -n "$port" ]] || continue
     flag=t; [[ "$t" == quic_plain ]] && flag=u
     listening="$(ss -ln"$flag"p 2>/dev/null || true)"
-    grep -q ":$port " <<< "$listening" || missing="not listening on $t port $port"
+    grep ":$port " <<< "$listening" | grep -q '"nym-bridge"' || missing="nym-bridge not listening on $t port $port"
   done <<< "$PORTS"
   [[ -z "$missing" ]] && break
 done

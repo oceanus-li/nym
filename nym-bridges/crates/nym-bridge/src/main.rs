@@ -66,6 +66,15 @@ async fn accept_tcp(listener: &TcpListener, transport: &str) -> (TcpStream, Sock
     }
 }
 
+/// Has the kernel close the connection of a peer that vanished without closing it, for example by
+/// losing its network. SSH and QUIC detect this themselves.
+fn enable_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        warn!("failed to enable tcp keepalive: {e}");
+    }
+}
+
 /// File descriptors left for listeners, logging and the runtime when deriving the total limit.
 const RESERVED_DESCRIPTORS: u64 = 32;
 
@@ -350,6 +359,7 @@ async fn launch_tls_listener(
                     continue;
                 };
 
+                enable_keepalive(&stream);
                 let acceptor = acceptor.clone();
                 let client_token = token.clone();
                 let fwd = fwd_cfg.clone();
@@ -839,6 +849,27 @@ mod test {
         tokio::time::pause();
         tokio::time::sleep(HANDSHAKE_TIMEOUT + Duration::from_secs(1)).await;
         assert_eq!(connections.open.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn quic_client_gets_one_stream_and_no_datagrams() {
+        let server = quic_listener(None, &TotalConnections::new(16)).await;
+        let connection = connect(server.address).await.unwrap();
+        assert_eq!(connection.max_datagram_size(), None);
+
+        let _stream = connection.open_bi().await.unwrap();
+        let second = tokio::time::timeout(Duration::from_millis(200), connection.open_bi());
+        assert!(second.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn keepalive_is_enabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        enable_keepalive(&stream);
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
     }
 
     #[tokio::test]

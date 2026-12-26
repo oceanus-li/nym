@@ -280,7 +280,7 @@ Fields requiring manual review:
 
 Connections across all transports are limited to half of the process's file descriptor limit less
 a small reserve (at most 32768); the number is logged at startup. Raise `LimitNOFILE` to raise it.
-A session that gets no reply from `forward.address` within 30 seconds is closed.
+A session that gets no reply from `forward.address` within 180 seconds is closed.
 
 #### 3) Bridge client parameter file
 
