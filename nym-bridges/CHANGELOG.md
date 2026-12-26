@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `per_ip_connection_limit` caps concurrent connections from a single client IP across all transports (default 64)
+- `per_ip_connection_limit` caps concurrent connections from a single client IP, or IPv6 /64, across all transports (default 64). TLS and SSH connections from loopback are exempt, for setups with a reverse proxy
 
 ### Removed
 

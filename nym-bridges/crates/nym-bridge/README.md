@@ -58,10 +58,12 @@ StartLimitIntervalSec=30
 # User=<USER>
 # Group=<USER>
 # Type=simple
-LimitNOFile=65536
+LimitNOFILE=65536
 ExecStart=/usr/local/bin/nym-bridge
 
-Restart=on-abnormal
+# on-failure so a non-zero exit (e.g. all transport listeners dying) triggers a restart;
+# on-abnormal would miss it. A clean operator stop is left stopped.
+Restart=on-failure
 RestartSec=2
 
 [Install]
@@ -76,7 +78,7 @@ configuration is not the default location, the systemd service can be modified t
 
 ```diff
 [Service]
-LimitNOFile=65536
+LimitNOFILE=65536
 - ExecStart=/usr/local/bin/nym-bridge
 + ExecStart=/usr/local/bin/nym-bridge -c <path to bridge config file>
 ```
@@ -178,8 +180,10 @@ client_params_path = "/home/nym/.nym/nym-nodes/default-nym-node/config/client_br
 # Set of public IPs that address the listening host (usually and Ipv4 and IPv6 pair)
 public_ips = ["192.168.0.1", "fe80::1"]
 
-# Maximum number of concurrent connections to allow from a single client IP, counted across all
-# transports. Defaults to 64. Raise it if many clients share one address (e.g. behind a NAT).
+# Maximum number of concurrent connections to allow from a single client IP (for IPv6, a /64),
+# counted across all transports. Defaults to 64, and 0 refuses every client. Raise it if many
+# clients share one address (e.g. behind a NAT). TLS and SSH connections from loopback, such as
+# those of a reverse proxy on this host, are not counted.
 # per_ip_connection_limit = 64
 
 [forward]
@@ -201,8 +205,8 @@ listen = "[::]:4443"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow
-# connection_limit = 0
+# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
+# connection_limit = 2048
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, for use in ED25519 based self signed certs
 private_ed25519_identity_key_file = '/home/nym/.nym/nym-nodes/default-nym-node/data/quic_ed25519_identity.pem'
@@ -222,8 +226,8 @@ listen = "[::]:4443"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow
-# connection_limit = 0
+# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
+# connection_limit = 2048
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, for use in ED25519 based self signed certs
 private_ed25519_identity_key_file = '/home/nym/.nym/nym-nodes/default-nym-node/data/tls_ed25519_identity.pem'
@@ -243,8 +247,8 @@ listen = "[::]:4422"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow
-# connection_limit = 0
+# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
+# connection_limit = 2048
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, used as the SSH host key
 private_ed25519_identity_key_file = '/home/nym/.nym/nym-nodes/default-nym-node/data/ssh_ed25519_identity.pem'

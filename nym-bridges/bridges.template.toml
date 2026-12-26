@@ -23,8 +23,10 @@ public_ips_source = "auto"
 # Populated by `bridge-cfg`.
 # node_config_path = "/root/.nym/nym-nodes/default-nym-node/config/config.toml"
 
-# Maximum number of concurrent connections to allow from a single client IP, counted across all
-# transports. Defaults to 64. Raise it if many clients share one address (e.g. behind a NAT).
+# Maximum number of concurrent connections to allow from a single client IP (for IPv6, a /64),
+# counted across all transports. Defaults to 64, and 0 refuses every client. Raise it if many
+# clients share one address (e.g. behind a NAT). TLS and SSH connections from loopback, such as
+# those of a reverse proxy on this host, are not counted.
 # per_ip_connection_limit = 64
 
 [forward]
@@ -46,8 +48,8 @@ listen = "[::]:4443"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow
-# connection_limit = 0
+# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
+# connection_limit = 2048
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, for use in ED25519 based
 # self signed certs
@@ -68,8 +70,8 @@ listen = "[::]:4443"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow
-# connection_limit = 0
+# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
+# connection_limit = 2048
 
 # Path to file containing PKCS8 PEM encoded ed25519 identity private key, for use in ED25519 based
 # self signed certs
@@ -90,8 +92,8 @@ listen = "[::]:4422"
 # Client IP address to block.
 # block = "2a01::1234"
 
-# Maximum number of concurrent connections to allow
-# connection_limit = 0
+# Maximum number of concurrent connections to allow. Defaults to 2048, and 0 refuses every client.
+# connection_limit = 2048
 
 # Path to file containing PEM encoded ed25519 identity private key, for use in ED25519 based self signed certs
 # private_ed25519_identity_key_file = '/etc/nym/keys/ssh_ed25519_identity.pem'

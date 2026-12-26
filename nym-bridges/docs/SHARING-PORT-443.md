@@ -127,8 +127,16 @@ while still only being reachable via nginx's loopback proxy, never directly from
 
 ## A critical thing to know before adding any new transport at all
 
-`nym-bridge` aborts its **entire process** if even one configured listener fails to bind - not
-just that one transport. A port conflict on a brand new transport you're adding will take down
-the working transports too until you fix it and restart. Always confirm the target port is free
-(`ss -ltn "sport = :<port>"` / `ss -lun "sport = :<port>"`) before adding anything, and keep the
-pre-change backup (`add-stealth-ports.sh` does both automatically).
+A listener that fails to bind does not stop `nym-bridge`: the error is logged, that transport stays
+down until the next restart, and the others keep working. `systemctl status nym-bridge` therefore
+shows the service as active even when the new transport is not. Always confirm the target port is
+free (`ss -ltn "sport = :<port>"` / `ss -lun "sport = :<port>"`) before adding anything, run the
+same command after the restart to confirm that `nym-bridge` now listens there, and keep the
+pre-change backup (`add-stealth-ports.sh` does this automatically).
+
+## Connection limits behind the proxy
+
+`nym-bridge` sees every client of this setup as `127.0.0.1`, so `per_ip_connection_limit` and
+`block` cannot tell them apart. Loopback connections are exempt from `per_ip_connection_limit`, and
+`connection_limit` still caps their total. To limit single addresses, use nginx's `limit_conn` in
+the `stream` block.

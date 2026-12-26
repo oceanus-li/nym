@@ -85,8 +85,17 @@ fn unvalidated_share(limit: usize) -> usize {
     limit / 2
 }
 
-/// Tracks concurrent connections per source IP and refuses a peer already at the limit. Shared
-/// across all transports; each accepted connection holds a [`PerIpGuard`] for its lifetime, and
+/// The address a peer is counted under: an IPv4-mapped IPv6 address as its IPv4 form, and any other
+/// IPv6 address as its /64, since a single host usually controls at least that much.
+fn per_ip_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
+/// Tracks concurrent connections per source IP (see [`per_ip_key`]) and refuses a peer already at
+/// the limit. Shared across all transports; each accepted connection holds a [`PerIpGuard`] for its lifetime, and
 /// dropping the guard frees the slot.
 #[derive(Clone)]
 struct PerIpLimiter {
@@ -107,14 +116,23 @@ impl PerIpLimiter {
     /// Whether `ip` has used up the slots open to a peer of unvalidated address.
     fn requires_validation(&self, ip: IpAddr) -> bool {
         let counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
-        let count = counts.get(&ip.to_canonical()).copied().unwrap_or(0);
+        let count = counts.get(&per_ip_key(ip)).copied().unwrap_or(0);
         count >= unvalidated_share(self.max)
     }
 
-    /// Reserve a slot for `ip` (canonicalized so an IPv4 peer and its IPv4-mapped IPv6 form share
-    /// one budget). Returns `None` if the IP is already at the limit.
+    /// [`Self::try_acquire`] for TCP peers. Loopback peers are not limited: they are the clients of
+    /// a reverse proxy on this host (see docs/SHARING-PORT-443.md), who all share its address.
+    fn try_acquire_tcp(&self, ip: IpAddr) -> Option<PerIpGuard> {
+        if self.max > 0 && ip.to_canonical().is_loopback() {
+            // a slot of a limiter of its own
+            return Self::new(None).try_acquire(ip);
+        }
+        self.try_acquire(ip)
+    }
+
+    /// Reserve a slot for `ip`. Returns `None` if it is already at the limit.
     fn try_acquire(&self, ip: IpAddr) -> Option<PerIpGuard> {
-        let ip = ip.to_canonical();
+        let ip = per_ip_key(ip);
         let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
         // only inserted on success, so that refused peers never leave an entry in the map
         let count = counts.get(&ip).copied().unwrap_or(0);
@@ -330,7 +348,8 @@ async fn launch_quic_listener(
                         }
 
                     }
-                    None => warn!("listener closed"),
+                    // the endpoint is gone for good, so accepting again would only spin
+                    None => anyhow::bail!("quic endpoint closed"),
                 }
             }
         }
@@ -371,7 +390,7 @@ async fn launch_tls_listener(
                     continue;
                 }
 
-                let Some(ip_guard) = per_ip.try_acquire(address.ip()) else {
+                let Some(ip_guard) = per_ip.try_acquire_tcp(address.ip()) else {
                     info!("refusing due to per-ip connection limit");
                     continue;
                 };
@@ -459,7 +478,7 @@ async fn launch_ssh_listener(
                     continue;
                 }
 
-                let Some(ip_guard) = per_ip.try_acquire(address.ip()) else {
+                let Some(ip_guard) = per_ip.try_acquire_tcp(address.ip()) else {
                     info!("refusing due to per-ip connection limit");
                     continue;
                 };
@@ -689,6 +708,28 @@ mod test {
         let limiter = PerIpLimiter::new(Some(0));
         assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
         assert!(limiter.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn per_ip_limiter_counts_ipv6_by_64_prefix() {
+        let limiter = PerIpLimiter::new(Some(1));
+        let _guard = limiter.try_acquire(ip("2001:db8:0:1::1")).unwrap();
+        assert!(limiter.try_acquire(ip("2001:db8:0:1:ffff::2")).is_none());
+        assert!(limiter.try_acquire(ip("2001:db8:0:2::1")).is_some());
+    }
+
+    #[test]
+    fn per_ip_limiter_exempts_tcp_peers_on_loopback() {
+        let limiter = PerIpLimiter::new(Some(1));
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let _first = limiter.try_acquire_tcp(ip(loopback)).unwrap();
+            assert!(limiter.try_acquire_tcp(ip(loopback)).is_some());
+        }
+        let _guard = limiter.try_acquire_tcp(ip("192.0.2.1")).unwrap();
+        assert!(limiter.try_acquire_tcp(ip("192.0.2.1")).is_none());
+
+        let closed = PerIpLimiter::new(Some(0));
+        assert!(closed.try_acquire_tcp(ip("127.0.0.1")).is_none());
     }
 
     #[test]
