@@ -727,6 +727,13 @@ ansible-playbook deploy.yml -t quic
 ansible-playbook deploy.yml -l node2 -t quic
 ```
 
+The `quic` role also raises the open file limit of `nym-bridge` and restarts the bridge whenever it stops, with a systemd drop-in. To apply only that to nodes that already run a bridge, without running the bridge script again:
+```sh
+# restarts nym-bridge if the settings changed; fails on nodes without a bridge
+ansible-playbook deploy.yml -t quic_stay_up
+```
+The defaults are in `roles/quic/defaults/main.yml`. Your own drop-in in `/etc/systemd/system/nym-bridge.service.d/` takes precedence when its name sorts after `05-nym-ansible.conf`.
+
 To list all tags, run:
 ```sh
 ansible-playbook <PLAYBOOK>.yml --list-tags

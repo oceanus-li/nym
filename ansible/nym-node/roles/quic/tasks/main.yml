@@ -5,6 +5,36 @@
     mode: "0755"
   tags: quic
 
+# Written before the script runs, so that its restart of nym-bridge applies the settings.
+# To apply only this to a node that already runs a bridge: -t quic_stay_up
+- name: Ensure systemd drop-in dir for nym-bridge exists
+  file:
+    path: "{{ nym_bridge_dropin_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [quic, quic_stay_up]
+
+- name: Configure nym-bridge file limit and restarts
+  copy:
+    dest: "{{ nym_bridge_dropin_dir }}/{{ nym_bridge_dropin_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (nym-node quic role). Do not edit by hand.
+      [Unit]
+      StartLimitIntervalSec={{ nym_bridge_start_limit_interval_sec }}
+      StartLimitBurst={{ nym_bridge_start_limit_burst }}
+
+      [Service]
+      LimitNOFILE={{ nym_bridge_limit_nofile }}
+      Restart={{ nym_bridge_restart }}
+      RestartSec={{ nym_bridge_restart_sec }}
+  notify: Apply nym-bridge drop-in
+  tags: [quic, quic_stay_up]
+
 - name: Download quic_bridge_deployment.sh
   command:
     argv:
@@ -32,4 +62,5 @@
     NODE_CFG: "{{ nym_node_config_file | default('/root/.nym/nym-nodes/' ~ (nym_node_id | default('default-nym-node')) ~ '/config/config.toml') }}"
   loop:
     - full_bridge_setup
+  register: quic_bridge_setup
   tags: quic

@@ -1,0 +1,12 @@
+---
+# systemd settings that keep nym-bridge running, whichever unit file is installed.
+nym_bridge_limit_nofile: 65536
+nym_bridge_restart: "always"
+nym_bridge_restart_sec: 10
+# Give up after this many starts within the interval, so a broken config shows as failed.
+nym_bridge_start_limit_burst: 5
+nym_bridge_start_limit_interval_sec: 300
+
+nym_bridge_dropin_dir: "/etc/systemd/system/nym-bridge.service.d"
+# Numbered 05 so that an operator's own drop-in, such as 10-*.conf, is read later and wins.
+nym_bridge_dropin_file: "05-nym-ansible.conf"
