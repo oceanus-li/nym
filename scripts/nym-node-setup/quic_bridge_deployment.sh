@@ -239,6 +239,8 @@ rollback() {
     fi
     [[ -e "/usr/local/bin/$b.old" ]] && mv -f "/usr/local/bin/$b.old" "/usr/local/bin/$b" 2>/dev/null || true
   done
+  # also clears the restart limit that a failing bridge may have reached
+  systemctl reset-failed "$SERVICE" 2>/dev/null || true
   systemctl restart "$SERVICE" 2>/dev/null || true
 }
 
