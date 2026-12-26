@@ -1,4 +1,5 @@
 # Installed before the bridge script runs, so its daemon-reload/restart picks it up.
+# Numbered 05 so an operator's own drop-in (10-*.conf etc.) is read later and wins.
 # Apply only this to an existing node with: --tags quic_stay_up
 - name: Create nym-bridge drop-in directory
   file:
@@ -11,8 +12,8 @@
 
 - name: Template nym-bridge stay-up drop-in
   template:
-    src: 10-stay-up.conf.j2
-    dest: /etc/systemd/system/nym-bridge.service.d/10-stay-up.conf
+    src: 05-ansible-quic.conf.j2
+    dest: /etc/systemd/system/nym-bridge.service.d/05-ansible-quic.conf
     owner: root
     group: root
     mode: "0644"

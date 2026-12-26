@@ -411,7 +411,7 @@ ansible-playbook deploy.yml -t quic
 ansible-playbook deploy.yml -l node2 -t quic
 ```
 
-The `quic` role also installs a systemd drop-in (`/etc/systemd/system/nym-bridge.service.d/10-stay-up.conf`) which raises the open file limit of `nym-bridge` and restarts it whenever it stops. To apply only this drop-in to an already deployed bridge node, without re-running the bridge setup script (which regenerates the bridge config), run:
+The `quic` role also installs a systemd drop-in (`/etc/systemd/system/nym-bridge.service.d/05-ansible-quic.conf`) which raises the open file limit of `nym-bridge` and restarts it whenever it stops. To apply only this drop-in to an already deployed bridge node, without re-running the bridge setup script (which regenerates the bridge config), run:
 ```sh
 # this restarts nym-bridge if the drop-in changed
 ansible-playbook deploy.yml -t quic_stay_up
