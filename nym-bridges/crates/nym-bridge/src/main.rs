@@ -3,7 +3,8 @@ use clap::Parser;
 use nym_bin_common::bin_info;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal;
-use tokio_util::sync::CancellationToken;
+use tokio::task::JoinSet;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,6 +76,9 @@ fn enable_keepalive(stream: &TcpStream) {
     }
 }
 
+/// How long a failed transport waits before it is tried again.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// File descriptors left for listeners, logging and the runtime when deriving the total limit.
 const RESERVED_DESCRIPTORS: u64 = 32;
 
@@ -145,6 +149,89 @@ impl Drop for OpenConnectionGuard {
     }
 }
 
+/// Spawns a task per transport. `token` is cancelled once all of them are failed at the same time.
+fn spawn_transports(
+    transports: Vec<TransportServerConfig>,
+    fwd_cfg: ForwardConfig,
+    connections: TotalConnections,
+    token: &CancellationToken,
+) -> JoinSet<()> {
+    // held by each transport that is not failed: dropping the last one cancels the token
+    let serving = Arc::new(token.clone().drop_guard());
+    let mut tasks = JoinSet::new();
+    for transport in transports {
+        let (name, address) = match &transport {
+            TransportServerConfig::QuicPlain(options) => ("quic", options.listen),
+            TransportServerConfig::TlsPlain(options) => ("tls", options.listen),
+            TransportServerConfig::SshPlain(options) => ("ssh", options.listen),
+        };
+        let (cloned_token, fwd_cfg, connections) =
+            (token.clone(), fwd_cfg.clone(), connections.clone());
+        let launch = move || {
+            launch_listener(
+                cloned_token.clone(),
+                fwd_cfg.clone(),
+                transport.clone(),
+                connections.clone(),
+            )
+        };
+        tasks.spawn(keep_running(
+            name,
+            address,
+            token.clone(),
+            serving.clone(),
+            launch,
+        ));
+    }
+    tasks
+}
+
+/// Runs a listener until `token` is cancelled, trying again after a pause whenever it fails.
+async fn keep_running<F: Future<Output = Result<()>>>(
+    name: &str,
+    address: SocketAddr,
+    token: CancellationToken,
+    mut serving: Arc<DropGuard>,
+    launch: impl Fn() -> F,
+) {
+    while let Err(e) = launch().await {
+        error!(
+            "{name} listener on {address} failed: {e:#}; will retry in {}s if another transport \
+             is still working",
+            RETRY_INTERVAL.as_secs()
+        );
+        let others = Arc::downgrade(&serving);
+        drop(serving);
+        tokio::select! {
+            _ = token.cancelled() => return,
+            _ = tokio::time::sleep(RETRY_INTERVAL) => {}
+        }
+        let Some(guard) = others.upgrade() else {
+            return;
+        };
+        serving = guard;
+    }
+}
+
+async fn launch_listener(
+    token: CancellationToken,
+    fwd_cfg: ForwardConfig,
+    transport: TransportServerConfig,
+    connections: TotalConnections,
+) -> Result<()> {
+    match transport {
+        TransportServerConfig::QuicPlain(options) => {
+            launch_quic_listener(token, fwd_cfg, options, connections).await
+        }
+        TransportServerConfig::TlsPlain(options) => {
+            launch_tls_listener(token, fwd_cfg, options, connections).await
+        }
+        TransportServerConfig::SshPlain(options) => {
+            launch_ssh_listener(token, fwd_cfg, options, connections).await
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -168,8 +255,8 @@ async fn main() -> Result<()> {
     // Setup for graceful shutdown
     let token = CancellationToken::new();
 
-    // Launch the listener(s). A listener that fails logs and exits its own task without
-    // cancelling the shared token, so the others keep serving.
+    // Launch the listener(s). A listener that fails is retried without disturbing the others, but
+    // once none is left working the token is cancelled and the process exits.
     info!("starting up");
     let descriptor_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
     let connections = TotalConnections::new(total_connection_limit(descriptor_limit));
@@ -177,42 +264,8 @@ async fn main() -> Result<()> {
         "limiting concurrent connections to {} across all transports",
         connections.max
     );
-    let mut transport_listeners = tokio::task::JoinSet::new();
-    for transport_config in config.transports {
-        let cloned_token = token.clone();
-        let fwd_config = config.forward.clone();
-        let connections = connections.clone();
-
-        match transport_config {
-            TransportServerConfig::QuicPlain(options) => {
-                transport_listeners.spawn(async move {
-                    if let Err(e) =
-                        launch_quic_listener(cloned_token, fwd_config, options, connections).await
-                    {
-                        error!("quic listener failed: {e}");
-                    }
-                });
-            }
-            TransportServerConfig::TlsPlain(options) => {
-                transport_listeners.spawn(async move {
-                    if let Err(e) =
-                        launch_tls_listener(cloned_token, fwd_config, options, connections).await
-                    {
-                        error!("tls listener failed: {e}");
-                    }
-                });
-            }
-            TransportServerConfig::SshPlain(options) => {
-                transport_listeners.spawn(async move {
-                    if let Err(e) =
-                        launch_ssh_listener(cloned_token, fwd_config, options, connections).await
-                    {
-                        error!("ssh listener failed: {e}");
-                    }
-                });
-            }
-        }
-    }
+    let mut transport_listeners =
+        spawn_transports(config.transports, config.forward, connections, &token);
 
     info!("local forward running, waiting for shutdown");
     // ctrl_c is a clean, operator-initiated shutdown (exit 0). Anything else is an internal
@@ -230,7 +283,7 @@ async fn main() -> Result<()> {
             }
             false
         }
-        // pending while any listener is still running
+        // pending until no listener is left working
         _ = async { while transport_listeners.join_next().await.is_some() {} } => {
             error!("all transport listeners have exited; nothing left to serve");
             token.cancel();
@@ -645,6 +698,7 @@ async fn handle_quic_connection_inner(
 #[cfg(test)]
 mod test {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn total_limit_follows_the_descriptor_limit() {
@@ -950,5 +1004,145 @@ mod test {
         })
         .await
         .expect("nothing from the listener")
+    }
+
+    fn tls_config(listen: SocketAddr) -> TransportServerConfig {
+        tls::ServerConfig {
+            listen,
+            identity_key: Some(TEST_IDENTITY_KEY.into()),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn ssh_config(listen: SocketAddr) -> TransportServerConfig {
+        ssh::ServerConfig {
+            listen,
+            identity_key: Some(TEST_IDENTITY_KEY.into()),
+            client_auth_key: Some(TEST_IDENTITY_KEY.into()),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    /// Takes a port, so that no listener can bind it until the socket is dropped.
+    fn taken_port() -> (std::net::TcpListener, SocketAddr) {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        (socket, address)
+    }
+
+    /// Lets `duration` pass at once. IO is left to real time, so that timeouts around it hold.
+    async fn skip(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn failed_transport_is_retried_without_disturbing_others() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tls_address = free_address();
+        let (blocker, ssh_address) = taken_port();
+        let connections = TotalConnections::new(16);
+        let token = CancellationToken::new();
+        let _stop = token.clone().drop_guard();
+        let _listeners = spawn_transports(
+            vec![tls_config(tls_address), ssh_config(ssh_address)],
+            forward_config(),
+            connections.clone(),
+            &token,
+        );
+        tokio::task::yield_now().await;
+
+        // the port is still taken at the first retry
+        skip(RETRY_INTERVAL + Duration::from_secs(1)).await;
+        // a connection to the working transport, still in its handshake at the second one
+        skip(RETRY_INTERVAL - HANDSHAKE_TIMEOUT / 2).await;
+        let mut existing = TcpStream::connect(tls_address).await.unwrap();
+        wait_for_open(&connections, 1).await;
+
+        drop(blocker);
+        skip(HANDSHAKE_TIMEOUT / 2).await;
+
+        let ssh = TcpStream::connect(ssh_address).await.unwrap();
+        assert_eq!(read_first_byte(&ssh).await, 1, "ssh sent no banner");
+        let read = tokio::time::timeout(Duration::from_millis(100), existing.read_u8()).await;
+        assert!(read.is_err(), "existing connection closed: {read:?}");
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_transports_failing_cancels_at_once() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (_first, first) = taken_port();
+        let (_second, second) = taken_port();
+        for transports in [
+            vec![],
+            vec![ssh_config(first)],
+            vec![ssh_config(first), tls_config(second)],
+        ] {
+            let token = CancellationToken::new();
+            let start = tokio::time::Instant::now();
+            let listeners = spawn_transports(
+                transports,
+                forward_config(),
+                TotalConnections::new(16),
+                &token,
+            );
+            tokio::time::timeout(RETRY_INTERVAL * 2, listeners.join_all())
+                .await
+                .expect("still retrying with nothing served");
+            assert!(token.is_cancelled());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_working_transport_failing_cancels_while_another_waits() {
+        let token = CancellationToken::new();
+        let serving = Arc::new(token.clone().drop_guard());
+        let address = SocketAddr::from(([127, 0, 0, 1], 1));
+        let lifetime = RETRY_INTERVAL + RETRY_INTERVAL / 2;
+        let start = tokio::time::Instant::now();
+
+        let broken = keep_running("first", address, token.clone(), serving.clone(), || async {
+            anyhow::bail!("broken")
+        });
+        let dying = keep_running(
+            "second",
+            address,
+            token.clone(),
+            serving,
+            move || async move {
+                tokio::time::sleep(lifetime).await;
+                anyhow::bail!("died")
+            },
+        );
+        tokio::join!(broken, dying);
+
+        assert!(token.is_cancelled());
+        assert_eq!(start.elapsed(), lifetime);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_ends_a_retry_wait() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (_blocker, taken) = taken_port();
+        let token = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let listeners = spawn_transports(
+            vec![tls_config(free_address()), ssh_config(taken)],
+            forward_config(),
+            TotalConnections::new(16),
+            &token,
+        );
+        tokio::task::yield_now().await;
+        assert!(!token.is_cancelled());
+
+        token.cancel();
+        listeners.join_all().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

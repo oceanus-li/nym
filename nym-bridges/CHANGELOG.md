@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Once half of that limit, or of the QUIC `connection_limit`, is in use, the QUIC listener makes new clients validate their address with a retry, so forged source addresses cannot lock them out
 - A session that gets no reply from the forward address within 180 seconds is now ended (in `forward::responder::process_udp`)
 - The QUIC listener now allows one stream and no datagrams, and the SSH listener one channel, per connection: the only ones they read
-- The daemon now exits non-zero when it shuts down because every transport listener has exited, and both systemd units use `Restart=on-failure`
+- A transport listener that fails is retried every 30 seconds while another one is working
+- The daemon now exits non-zero as soon as every transport listener has failed, and both systemd units use `Restart=on-failure`
 
 ### Removed
 

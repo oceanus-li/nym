@@ -127,8 +127,8 @@ while still only being reachable via nginx's loopback proxy, never directly from
 
 ## A critical thing to know before adding any new transport at all
 
-A listener that fails to bind does not stop `nym-bridge`: the error is logged, that transport stays
-down until the next restart, and the others keep working. `systemctl status nym-bridge` therefore
+A listener that fails to bind does not stop `nym-bridge`: the error is logged, the others keep
+working, and that transport is retried every 30 seconds. `systemctl status nym-bridge` therefore
 shows the service as active even when the new transport is not. Always confirm the target port is
 free (`ss -ltn "sport = :<port>"` / `ss -lun "sport = :<port>"`) before adding anything, run the
 same command after the restart to confirm that `nym-bridge` now listens there, and keep the
