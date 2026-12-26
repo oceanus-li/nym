@@ -1,3 +1,24 @@
+# Installed before the bridge script runs, so its daemon-reload/restart picks it up.
+# Apply only this to an existing node with: --tags quic_stay_up
+- name: Create nym-bridge drop-in directory
+  file:
+    path: /etc/systemd/system/nym-bridge.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [quic, quic_stay_up]
+
+- name: Template nym-bridge stay-up drop-in
+  template:
+    src: 10-stay-up.conf.j2
+    dest: /etc/systemd/system/nym-bridge.service.d/10-stay-up.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Apply nym-bridge drop-in
+  tags: [quic, quic_stay_up]
+
 - name: Download quic_bridge_deployment.sh
   command:
     cmd: "curl -fsSL {{ quic_bridge_deployment_url }} -o /root/nym-binaries/quic_bridge_deployment.sh"
@@ -9,7 +30,7 @@
     mode: "0755"
   tags: quic
 
-- name: Configure tunnel manager
+- name: Run QUIC bridge deployment script
   become: true
   command:
     cmd: "/root/nym-binaries/quic_bridge_deployment.sh {{ item }}"
@@ -17,4 +38,5 @@
     NONINTERACTIVE: "1"
   loop:
     - full_bridge_setup
+  register: quic_bridge_setup
   tags: quic
